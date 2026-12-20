@@ -1,262 +1,260 @@
-"""AI-powered map generation from natural language descriptions.
+"""Make a map from a text description.
 
-Uses Claude API to convert user descriptions into MapBuilder code,
-then executes it to produce a map file.
+With an API key, Claude turns the description into a map spec: plain data
+that says how many players, which theme and which terrain features. Without
+a key, keywords in the description give the spec.
+
+In both cases ``generator.build_map`` builds the map from the spec and the
+engine rules in ``validate.py`` check the result. The model never writes
+code or file content, so it cannot produce a map that the game rejects.
 """
 
 from __future__ import annotations
 
 import json
-import re
-import traceback
-from pathlib import Path
-from typing import Optional
 
-from cnc_zh_map_maker.builder import (
-    MapBuilder,
-    MapSize,
-    TerrainPreset,
-    LightingPreset,
-    OBJECTS,
+from cnc_zh_map_maker.generator import (
+    FEATURE_TYPES,
+    LAYOUTS,
+    TECH_KINDS,
+    THEMES,
+    TIMES,
+    GeneratedMap,
+    MapSpec,
+    build_map,
+    map_size,
+    spec_from_text,
+    start_positions,
 )
-from cnc_zh_map_maker.data_model import MapWeatherType
 from cnc_zh_map_maker.map_file import MapFile
 
-SYSTEM_PROMPT = """\
-You are a C&C Generals Zero Hour map designer. Given a description, output ONLY valid Python code \
-that uses the MapBuilder API to create the map. No markdown, no explanation, just code.
+DEFAULT_MODEL = "claude-opus-5-5"
+MAX_DESCRIPTION_CHARS = 4000
 
-The code MUST:
-1. Create a MapBuilder with a creative name and appropriate size
-2. Set terrain and lighting
-3. Add player starts with add_skirmish_players()
-4. Add supply docks near each player
-5. Add terrain features (hills, valleys, cliffs, plateaus)
-6. Add objects (trees, rocks, buildings, tech buildings)
-7. End with: map_file = builder.build()
 
-Available API:
+class MapGenerationError(RuntimeError):
+    """The description could not be turned into a map spec."""
 
-```
-from cnc_zh_map_maker.builder import MapBuilder, MapSize, TerrainPreset, LightingPreset
-from cnc_zh_map_maker.data_model import MapWeatherType
 
-# Sizes: TINY_2P(100x100), SMALL_2P(150x150), MEDIUM_2P(200x200),
-#        MEDIUM_4P(250x250), LARGE_4P(300x300), LARGE_8P(400x400), HUGE_8P(500x500)
-# Terrains: DESERT, GRASS, SNOW, DIRT, URBAN, SAND, ROCK, MUD
-# Lighting: DEFAULT, DESERT_AFTERNOON, FOREST_MORNING, URBAN_NIGHT, SNOW_OVERCAST
-# Weather: MapWeatherType.NORMAL, MapWeatherType.SNOWY
+_NUMBER = {"type": "number"}
+_FEATURE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "type": {"type": "string", "enum": list(FEATURE_TYPES)},
+        "x": _NUMBER,
+        "y": _NUMBER,
+        "radius": _NUMBER,
+        "height": _NUMBER,
+        "x2": _NUMBER,
+        "y2": _NUMBER,
+        "width": _NUMBER,
+        "density": _NUMBER,
+        "count": {"type": "integer"},
+        "kind": {"type": "string", "enum": list(TECH_KINDS)},
+        "ramps": {"type": "integer"},
+    },
+    "required": [
+        "type", "x", "y", "radius", "height", "x2", "y2",
+        "width", "density", "count", "kind", "ramps",
+    ],
+    "additionalProperties": False,
+}
 
-builder = MapBuilder("Map Name", size=MapSize.SMALL_2P, weather=MapWeatherType.NORMAL)
-builder.set_terrain(TerrainPreset.DESERT)
-builder.add_terrain(TerrainPreset.ROCK)  # additional blend texture
-builder.set_lighting(LightingPreset.DESERT_AFTERNOON)
-builder.set_base_elevation(14.0)  # world units, default ~15.6
+SPEC_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "players": {"type": "integer", "enum": [2, 3, 4, 5, 6, 7, 8]},
+        "size": {"type": "string", "enum": ["small", "medium", "large"]},
+        "theme": {"type": "string", "enum": sorted(THEMES)},
+        "time_of_day": {"type": "string", "enum": list(TIMES)},
+        "layout": {"type": "string", "enum": list(LAYOUTS)},
+        "roughness": _NUMBER,
+        "trees": _NUMBER,
+        "supplies_per_player": {"type": "integer", "enum": [1, 2, 3]},
+        "oil_per_player": {"type": "integer", "enum": [0, 1, 2]},
+        "center_tech": {"type": "boolean"},
+        "features": {"type": "array", "items": _FEATURE_SCHEMA},
+    },
+    "required": [
+        "name", "players", "size", "theme", "time_of_day", "layout", "roughness",
+        "trees", "supplies_per_player", "oil_per_player", "center_tech", "features",
+    ],
+    "additionalProperties": False,
+}
 
-# Topology
-builder.add_hill(center=(x, y), radius=25, height=15.0, falloff=2.0)  # 1=cone, 2=smooth, 3=very smooth
-builder.add_valley(center=(x, y), radius=20, depth=10.0, falloff=2.0)
-builder.add_cliff(start=(x1, y1), end=(x2, y2), height=12.0, width=8)
-builder.add_plateau(center=(x, y), radius=30, height=18.0)
 
-# Players (positions in grid coords, not world coords)
-positions = [(30, 30), (120, 120)]  # must be within map bounds
-builder.add_skirmish_players(2, positions)  # auto-creates AI waypoints
-builder.add_supply_dock(player_num, (x, y))  # near each player start
+def _first_start_table() -> str:
+    """Where the first base is, for each number of players and layout."""
+    lines = []
+    for players in range(2, 9):
+        for layout in ("corners", "sides", "circle"):
+            if layout != "circle" and players not in (2, 4):
+                continue
+            spec = MapSpec(players=players, layout=layout)
+            width, height = map_size(spec)
+            x, y = start_positions(spec)[0]
+            lines.append(f"- {players} players, {layout}: ({x / width:.2f}, {y / height:.2f})")
+    return "\n".join(lines)
 
-# Objects
-builder.add_object("TypeName", (x, y), angle=0, owner="")
-builder.add_trees((x1, y1, x2, y2), count=20, seed=42)
-builder.add_rocks((x1, y1, x2, y2), count=10, seed=42)
-builder.add_civilian_buildings((x1, y1, x2, y2), count=5, seed=42)
-builder.add_tech_building("TechOilDerrick", (x, y), angle=-45)
-builder.add_tech_building("TechHospital", (x, y))
 
-# Tech building types: TechOilDerrick, TechOilRefinery, TechArtilleryPlatform, TechHospital
+SYSTEM_PROMPT = f"""\
+You design skirmish maps for the strategy game Command & Conquer: Generals Zero Hour. \
+The player describes a map in a sentence or two. You answer with a map spec: a JSON \
+object that a map generator turns into a playable map.
 
-map_file = builder.build()
-```
+The generator does the work that must be exact. It places each base with its supply \
+docks, supply piles and oil derricks, keeps the ground under a base flat, adds the \
+paths the computer player uses to attack, paints the textures, and repairs the terrain \
+if units cannot reach a base. So you do not place bases or supplies. Your job is the \
+character of the map: its size, theme, mood and the terrain features that make it \
+interesting to play.
 
-RULES:
-- All coordinates must be within map bounds (0 to width/height)
-- Place player starts with margin from edges (at least 15% of map size)
-- Each player needs 1-2 supply docks within 25 units of their start
-- Use seed parameter for random scatter functions for reproducibility
-- Mirror the layout for fairness in competitive maps
-- Add variety: mix hills, valleys, and flat areas
-- Place tech buildings equidistant from all players
-- Garrisonable buildings near chokepoints
-- The variable MUST be called map_file at the end
+Coordinates are fractions of the map. x goes from 0 (west) to 1 (east), y from 0 \
+(south) to 1 (north). The middle of the map is (0.5, 0.5).
+
+Bases sit evenly around the middle. The other bases follow from the first one by a \
+turn of 360 / players degrees around the middle. The first base is at:
+{_first_start_table()}
+The layout "auto" means corners for 2 or 4 players and circle for the other counts.
+
+Each feature you give is repeated for every player by the same turn around the middle. \
+Give a feature once, for the part of the map near the first base, and every player gets \
+the same one. A feature at the middle appears once. This keeps the map fair, so do not \
+list the copies yourself.
+
+Fields of the spec:
+- name: a short name, letters, digits and spaces only.
+- players: 2 to 8. Use the number in the description; without one, use 2.
+- size: small, medium or large, relative to the number of players.
+- theme: {", ".join(sorted(THEMES))}. The theme sets the ground textures, the trees and the rocks.
+- time_of_day: {", ".join(TIMES)}.
+- layout: {", ".join(LAYOUTS)}.
+- roughness: 0 (flat ground) to 1 (rolling ground).
+- trees: 0 (none) to 1 (many groups of trees over the whole map).
+- supplies_per_player: 1 to 3 supply docks for each base. 2 is the usual value.
+- oil_per_player: 0 to 2 oil derricks near each base.
+- center_tech: true puts a tech building in the middle, something to fight for.
+- features: 0 to 12 features, see below.
+
+Feature types. Every feature has all fields; use 0 or the first allowed value for a \
+field that the type does not use.
+- hill: x, y, radius (0.05 to 0.3), height (4 to 30). Units can drive over a hill.
+- valley: x, y, radius, height (the depth, 2 to 10).
+- plateau: x, y, radius (0.08 to 0.2), height (12 to 30), ramps (the number of ways up). \
+The edge is a cliff, so the ramps are the only ways up. A plateau in the middle gets \
+one ramp towards each base when ramps equals players.
+- ridge: a wall from (x, y) to (x2, y2), with width (0.02 to 0.06) and height (12 to 30). \
+Units cannot cross it, except at the gap the generator cuts in its middle. Use ridges to \
+make chokepoints, for example between two neighbouring bases.
+- forest: x, y, radius, density (0 to 1). Trees are scenery: they do not stop units.
+- rocks: x, y, radius, density.
+- village: x, y, radius, count (1 to 12 civilian buildings that infantry can enter).
+- tech: x, y, kind ({", ".join(TECH_KINDS)}).
+- supply: x, y. An extra supply dock, a place to expand to.
+
+What makes a map good to play: open ground around each base, two or three different \
+ways from a base to the middle, something worth holding between the bases (high ground, \
+a tech building, extra supplies), and cover or chokepoints on the way. Keep features \
+out of a circle of about 0.12 around a base. Follow the description first; fill in the \
+rest with these ideas.
 """
+
+
+def spec_from_description(
+    description: str,
+    api_key: str = "",
+    model: str = DEFAULT_MODEL,
+    client: object = None,
+) -> MapSpec:
+    """Ask Claude for a map spec.
+
+    ``client`` is an ``anthropic.Anthropic`` object. Without it, one is made
+    from ``api_key``, or from the credentials in the environment.
+    """
+    description = description.strip()
+    if not description:
+        raise MapGenerationError("The description is empty.")
+    if len(description) > MAX_DESCRIPTION_CHARS:
+        raise MapGenerationError(
+            f"The description has {len(description)} characters. Use {MAX_DESCRIPTION_CHARS} or fewer."
+        )
+    try:
+        import anthropic
+    except ImportError as exc:
+        raise MapGenerationError(
+            "The anthropic package is not installed. Install it with: pip install anthropic"
+        ) from exc
+
+    if client is None:
+        client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+
+    try:
+        # A refused request runs again on the model Anthropic recommends.
+        response = client.beta.messages.create(  # type: ignore[attr-defined]
+            model=model,
+            max_tokens=16000,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": description}],
+            output_config={
+                "effort": "medium",
+                "format": {"type": "json_schema", "schema": SPEC_SCHEMA},
+            },
+        )
+    except TypeError as exc:
+        # An old SDK does not know the arguments of this request.
+        raise MapGenerationError(
+            "The anthropic package is too old. Update it with: pip install -U anthropic"
+        ) from exc
+    except anthropic.AuthenticationError as exc:
+        raise MapGenerationError("The API key is not valid.") from exc
+    except anthropic.PermissionDeniedError as exc:
+        raise MapGenerationError(f"The API key cannot use the model {model}.") from exc
+    except anthropic.NotFoundError as exc:
+        raise MapGenerationError(f"The model {model} does not exist.") from exc
+    except anthropic.RateLimitError as exc:
+        raise MapGenerationError("The API rate limit is reached. Try again in a minute.") from exc
+    except anthropic.APIStatusError as exc:
+        raise MapGenerationError(f"The API returned error {exc.status_code}: {exc.message}") from exc
+    except anthropic.APIConnectionError as exc:
+        raise MapGenerationError("No connection to the Anthropic API. Check the network.") from exc
+
+    if response.stop_reason == "refusal":
+        raise MapGenerationError("The model declined this description. Describe the map in other words.")
+    if response.stop_reason == "max_tokens":
+        raise MapGenerationError("The answer of the model was cut off. Use a shorter description.")
+    text = next((block.text for block in response.content if block.type == "text"), "")
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise MapGenerationError("The model did not answer with a map spec.") from exc
+    if not isinstance(data, dict):
+        raise MapGenerationError("The model did not answer with a map spec.")
+    return MapSpec.from_dict(data)
+
+
+def generate(description: str, api_key: str = "", model: str = DEFAULT_MODEL) -> GeneratedMap:
+    """Make a map from a description: with Claude if there is a key, else from keywords."""
+    if api_key:
+        spec = spec_from_description(description, api_key, model)
+    else:
+        spec = spec_from_text(description)
+    return build_map(spec)
 
 
 def generate_map_from_description(
     description: str,
     api_key: str,
-    model: str = "claude-haiku-4-5-20251001",
+    model: str = DEFAULT_MODEL,
 ) -> tuple[MapFile, str, str]:
-    """Generate a map from a natural language description.
-
-    Args:
-        description: User's map description
-        api_key: Anthropic API key
-        model: Claude model to use
-
-    Returns:
-        (map_file, map_name, generated_code)
-
-    Raises:
-        Exception on API or code execution errors
-    """
-    import anthropic
-
-    client = anthropic.Anthropic(api_key=api_key)
-
-    message = client.messages.create(
-        model=model,
-        max_tokens=4096,
-        system=SYSTEM_PROMPT,
-        messages=[
-            {"role": "user", "content": description}
-        ],
-    )
-
-    code = message.content[0].text
-
-    # Strip markdown code fences if present
-    code = re.sub(r"^```python\s*\n?", "", code, flags=re.MULTILINE)
-    code = re.sub(r"^```\s*$", "", code, flags=re.MULTILINE)
-    code = code.strip()
-
-    # Ensure required imports are present
-    if "from cnc_zh_map_maker" not in code:
-        imports = (
-            "from cnc_zh_map_maker.builder import MapBuilder, MapSize, TerrainPreset, LightingPreset\n"
-            "from cnc_zh_map_maker.data_model import MapWeatherType\n\n"
-        )
-        code = imports + code
-
-    # Execute the generated code
-    namespace = {}
-    exec(code, namespace)
-
-    map_file = namespace.get("map_file")
-    if map_file is None:
-        raise ValueError("Generated code did not produce a 'map_file' variable")
-
-    if not isinstance(map_file, MapFile):
-        raise ValueError(f"'map_file' is {type(map_file)}, expected MapFile")
-
-    map_name = map_file.world_info.map_name or "Generated Map"
-
-    return map_file, map_name, code
+    """Make a map with Claude. Returns (map_file, map_name, spec as JSON text)."""
+    generated = build_map(spec_from_description(description, api_key, model))
+    return generated.map_file, generated.name, json.dumps(generated.spec.to_dict(), indent=2)
 
 
-def generate_map_offline(
-    description: str,
-) -> tuple[MapFile, str]:
-    """Generate a map without AI, using keyword matching for simple presets.
-
-    Fallback when no API key is available.
-    """
-    desc = description.lower()
-
-    # Detect player count
-    num_players = 2
-    for n in [8, 6, 4, 2]:
-        if str(n) in desc or f"{n}-player" in desc or f"{n} player" in desc:
-            num_players = n
-            break
-
-    # Detect size
-    if num_players >= 6:
-        size = MapSize.LARGE_8P
-    elif num_players >= 4:
-        size = MapSize.MEDIUM_4P
-    elif "large" in desc or "big" in desc:
-        size = MapSize.MEDIUM_2P
-    elif "tiny" in desc or "small" in desc:
-        size = MapSize.TINY_2P
-    else:
-        size = MapSize.SMALL_2P
-
-    # Detect terrain
-    terrain = TerrainPreset.GRASS
-    lighting = LightingPreset.DEFAULT
-    weather = MapWeatherType.NORMAL
-
-    if any(w in desc for w in ["desert", "sand", "arid", "dry"]):
-        terrain = TerrainPreset.DESERT
-        lighting = LightingPreset.DESERT_AFTERNOON
-    elif any(w in desc for w in ["snow", "ice", "winter", "frozen", "arctic"]):
-        terrain = TerrainPreset.SNOW
-        lighting = LightingPreset.SNOW_OVERCAST
-        weather = MapWeatherType.SNOWY
-    elif any(w in desc for w in ["urban", "city", "town"]):
-        terrain = TerrainPreset.URBAN
-        lighting = LightingPreset.URBAN_NIGHT if "night" in desc else LightingPreset.DEFAULT
-    elif any(w in desc for w in ["forest", "green", "grass", "jungle"]):
-        terrain = TerrainPreset.GRASS
-        lighting = LightingPreset.FOREST_MORNING
-
-    # Build map name from description
-    words = description.split()[:4]
-    map_name = " ".join(w.capitalize() for w in words) if words else "Generated Map"
-
-    w, h = size.value
-    margin = int(w * 0.18)
-    import math
-
-    builder = MapBuilder(map_name, size=size, weather=weather)
-    builder.set_terrain(terrain)
-    builder.set_lighting(lighting)
-    builder.set_base_elevation(14.0)
-
-    # Generate player positions in a circle
-    cx, cy = w / 2, h / 2
-    radius = min(w, h) / 2 - margin
-    positions = []
-    for i in range(num_players):
-        angle = (2 * math.pi * i / num_players) - math.pi / 2
-        x = cx + radius * math.cos(angle)
-        y = cy + radius * math.sin(angle)
-        positions.append((x, y))
-
-    builder.add_skirmish_players(num_players, positions)
-
-    # Supply docks
-    for i, (px, py) in enumerate(positions):
-        dx = 20 if px < cx else -20
-        builder.add_supply_dock(i + 1, (px + dx, py))
-
-    # Central feature
-    if any(w in desc for w in ["hill", "mountain", "plateau", "mesa"]):
-        builder.add_plateau(center=(cx, cy), radius=w // 8, height=20.0)
-    else:
-        builder.add_hill(center=(cx, cy), radius=w // 6, height=12.0, falloff=2.0)
-
-    # Hills near bases
-    for px, py in positions:
-        builder.add_hill(center=(px, py), radius=15, height=5.0, falloff=2.5)
-
-    # Tech buildings
-    if num_players == 2:
-        builder.add_tech_building("TechOilDerrick", (cx, cy - 20), angle=-45)
-        builder.add_tech_building("TechOilDerrick", (cx, cy + 20), angle=-45)
-    else:
-        for i in range(num_players):
-            angle = (2 * math.pi * i / num_players) + math.pi / num_players
-            tx = cx + radius * 0.5 * math.cos(angle)
-            ty = cy + radius * 0.5 * math.sin(angle)
-            builder.add_tech_building("TechOilDerrick", (tx, ty), angle=-45)
-
-    # Trees and rocks
-    builder.add_trees((margin, margin, w - margin, h - margin), count=num_players * 10, seed=42)
-    builder.add_rocks((cx - 30, cy - 30, cx + 30, cy + 30), count=8, seed=42)
-
-    # Civilian buildings in center
-    builder.add_civilian_buildings(
-        (cx - 20, cy - 20, cx + 20, cy + 20), count=min(4, num_players), seed=42
-    )
-
-    return builder.build(), map_name
+def generate_map_offline(description: str) -> tuple[MapFile, str]:
+    """Make a map from the keywords in a description. Needs no API key."""
+    generated = build_map(spec_from_text(description))
+    return generated.map_file, generated.name

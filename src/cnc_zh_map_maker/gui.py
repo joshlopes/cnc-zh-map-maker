@@ -4,20 +4,35 @@ Modern dark-themed interface for generating maps from text descriptions.
 Layout: header / scrollable body / sticky action footer — so the primary
 actions (Generate / Install / Save) are always reachable regardless of
 window size.
+
+The window needs only the standard library: the build of the Windows program
+leaves out numpy and Pillow.
+
+``--self-test <folder>`` checks the program without showing the window. The
+build of the Windows program runs it (tools/exe_self_test.py).
 """
 
 from __future__ import annotations
 
 import json
+import queue
+import shutil
+import sys
 import tempfile
 import threading
 import tkinter as tk
+import traceback
 from tkinter import ttk, messagebox, filedialog
 from pathlib import Path
 from typing import Optional
 
-from cnc_zh_map_maker.map_file import MapFile
+from cnc_zh_map_maker.builder import save_map
+from cnc_zh_map_maker.generator import GeneratedMap
 from cnc_zh_map_maker.installer import get_zh_maps_folder, install_map
+from cnc_zh_map_maker.map_file import MapFile
+from cnc_zh_map_maker.preview import render_preview
+
+PREVIEW_PIXELS = 260
 
 
 CONFIG_FILE = Path.home() / ".cnc-zh-map-maker.json"
@@ -52,14 +67,14 @@ FONT_MONO    = ("Consolas", 10)
 def load_config() -> dict:
     if CONFIG_FILE.exists():
         try:
-            return json.loads(CONFIG_FILE.read_text())
+            return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         except Exception:
             pass
     return {}
 
 
 def save_config(config: dict) -> None:
-    CONFIG_FILE.write_text(json.dumps(config, indent=2))
+    CONFIG_FILE.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
 
 class HoverButton(tk.Button):
@@ -109,9 +124,12 @@ class MapMakerApp:
         self.config = load_config()
         self.current_map: Optional[MapFile] = None
         self.current_map_name: str = ""
+        self.generated: Optional[GeneratedMap] = None
         self.temp_dir: Optional[Path] = None
-        self.generated_code: str = ""
         self._preview_image = None
+        # The worker thread puts its result here. Only the main thread may
+        # call Tk, so the main thread polls this queue.
+        self._results: queue.Queue = queue.Queue()
 
         self._setup_styles()
         self._build_ui()
@@ -180,6 +198,7 @@ class MapMakerApp:
                                   command=canvas.yview)
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.grid(row=0, column=0, sticky="nsew")
+        self.body_canvas = canvas
         scrollbar.grid(row=0, column=1, sticky="ns")
 
         body = tk.Frame(canvas, bg=c["bg"])
@@ -302,7 +321,8 @@ class MapMakerApp:
                     padx=18, pady=7).pack(side="left")
 
         tk.Label(card,
-                 text="Without a key the app falls back to a basic offline template (low variety).",
+                 text="Without a key, the app reads keywords in the description: players, theme, "
+                      "size, hills, plateau, chokepoints, valley, forest, rocks, village, oil.",
                  font=FONT_SMALL, fg=c["text_mute"], bg=c["surface"],
                  wraplength=820, justify="left").pack(anchor="w", pady=(0, 14))
 
@@ -354,8 +374,8 @@ class MapMakerApp:
                  fg=c["text_mute"], bg=c["surface"]).pack(side="left",
                                                           padx=(0, 8))
         for ex in [
-            "2p desert + river",
-            "4p snow mountains",
+            "2p desert plateau with oil",
+            "4p snow mountains with chokepoints",
             "8p urban sprawl",
             "2p forest chokepoints",
         ]:
@@ -378,10 +398,14 @@ class MapMakerApp:
         inner = tk.Frame(card, bg=c["surface"])
         inner.pack(fill="both", expand=True)
 
-        self.canvas = tk.Canvas(inner, width=260, height=260,
+        left = tk.Frame(inner, bg=c["surface"])
+        left.pack(side="left", anchor="n", padx=(0, 16))
+        self.canvas = tk.Canvas(left, width=PREVIEW_PIXELS, height=PREVIEW_PIXELS,
                                 bg=c["input"], highlightthickness=1,
                                 highlightbackground=c["border"], bd=0)
-        self.canvas.pack(side="left", padx=(0, 16))
+        self.canvas.pack()
+        tk.Label(left, text="●  start     ■  supply dock     ◆  tech building",
+                 font=FONT_SMALL, fg=c["text_mute"], bg=c["surface"]).pack(pady=(8, 0))
         self.canvas.create_text(130, 130,
             text="Map preview\nappears here\nafter generating",
             fill=c["text_mute"], font=FONT_SMALL, justify="center")
@@ -394,7 +418,7 @@ class MapMakerApp:
         self.info_text = tk.Text(info_wrap, font=FONT_MONO,
                                  bg=c["input"], fg=c["text"], relief="flat",
                                  wrap="word", bd=0, state="disabled",
-                                 height=14)
+                                 height=16, highlightthickness=0)
         self.info_text.pack(fill="both", expand=True)
 
     # ------------------------------------------------------------------
@@ -414,7 +438,7 @@ class MapMakerApp:
         if (self.api_key_var.get() or "").strip():
             self.api_status.config(text="● AI mode", fg=COLORS["success"])
         else:
-            self.api_status.config(text="● offline (basic) mode", fg=COLORS["warn"])
+            self.api_status.config(text="● keyword mode (no API key)", fg=COLORS["warn"])
 
     def _browse_folder(self):
         folder = filedialog.askdirectory(title="Select Zero Hour Maps Folder")
@@ -458,37 +482,35 @@ class MapMakerApp:
             daemon=True,
         )
         thread.start()
+        self.root.after(100, self._poll_result)
 
     def _generate_worker(self, description: str, api_key: str):
+        """Runs in a thread: no Tk calls here."""
         try:
-            if api_key:
-                from cnc_zh_map_maker.ai_generator import generate_map_from_description
-                map_file, map_name, code = generate_map_from_description(description, api_key)
-                self.generated_code = code
-            else:
-                from cnc_zh_map_maker.ai_generator import generate_map_offline
-                map_file, map_name = generate_map_offline(description)
-                self.generated_code = "(offline mode)"
-
-            self.current_map = map_file
-            self.current_map_name = map_name
-
-            self.temp_dir = Path(tempfile.mkdtemp(prefix="zhmap_"))
-            map_dir = self.temp_dir / map_name
-            map_dir.mkdir(parents=True, exist_ok=True)
-            map_file.save(map_dir / f"{map_name}.map")
-
-            from cnc_zh_map_maker.builder import MapBuilder
-            builder = MapBuilder.__new__(MapBuilder)
-            builder._width = map_file.height_map.width
-            builder._height = map_file.height_map.height
-            builder._base_elevation = 400
-            builder._generate_preview_tga(map_dir / f"{map_name}.tga")
-
-            self.root.after(0, self._on_generate_success)
+            from cnc_zh_map_maker.ai_generator import DEFAULT_MODEL, generate
+            model = self.config.get("model") or DEFAULT_MODEL
+            generated = generate(description, api_key, model)
+            temp_dir = Path(tempfile.mkdtemp(prefix="zhmap_"))
+            save_map(generated.map_file, generated.name, temp_dir)
+            self._results.put(("ok", (generated, temp_dir)))
         except Exception as e:
-            error_msg = str(e)
-            self.root.after(0, lambda: self._on_generate_error(error_msg))
+            self._results.put(("error", str(e) or type(e).__name__))
+
+    def _poll_result(self):
+        try:
+            kind, payload = self._results.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._poll_result)
+            return
+        if kind == "ok":
+            generated, temp_dir = payload
+            self.generated = generated
+            self.current_map = generated.map_file
+            self.current_map_name = generated.name
+            self.temp_dir = temp_dir
+            self._on_generate_success()
+        else:
+            self._on_generate_error(payload)
 
     def _on_generate_success(self):
         c = COLORS
@@ -515,83 +537,43 @@ class MapMakerApp:
         c = COLORS
         mf = self.current_map
         hm = mf.height_map
+        size = PREVIEW_PIXELS
 
         self.canvas.delete("all")
-        cw = ch = 260
+        img = tk.PhotoImage(width=size, height=size)
+        for y, row in enumerate(render_preview(mf, size)):
+            img.put("{" + " ".join(f"#{r:02x}{g:02x}{b:02x}" for r, g, b in row) + "}", to=(0, y))
+        self.canvas.create_image(0, 0, anchor="nw", image=img)
+        self._preview_image = img
 
-        if hm.elevations:
-            flat = [v for row in hm.elevations for v in row]
-            min_e, max_e = min(flat), max(flat)
-            e_range = max(1, max_e - min_e)
+        def to_canvas(obj):
+            # World units to pixels. North is at the top of the picture.
+            px = obj.x / 10.0 / max(1, hm.playable_width) * size
+            py = size - obj.y / 10.0 / max(1, hm.playable_height) * size
+            return px, py
 
-            img = tk.PhotoImage(width=cw, height=ch)
-            self.canvas.create_image(0, 0, anchor="nw", image=img)
-            self._preview_image = img
+        for obj in mf.objects:
+            if obj.is_waypoint:
+                continue
+            px, py = to_canvas(obj)
+            if obj.name == "SupplyDock":
+                self.canvas.create_rectangle(px - 4, py - 3, px + 4, py + 3,
+                                             fill="#ffd21f", outline="#1a1f29")
+            elif obj.name.startswith("Tech"):
+                self.canvas.create_polygon(px, py - 5, px + 5, py, px, py + 5, px - 5, py,
+                                           fill="#60a5fa", outline="#1a1f29")
+        for obj in mf.waypoints:
+            name = obj.waypoint_name
+            if name.startswith("Player_") and name.endswith("_Start"):
+                px, py = to_canvas(obj)
+                self.canvas.create_oval(px - 8, py - 8, px + 8, py + 8,
+                                        fill=c["primary"], outline="white", width=2)
+                self.canvas.create_text(px, py, text=name[7:-6], fill="white",
+                                        font=("Segoe UI", 8, "bold"))
 
-            for cy in range(ch):
-                row = []
-                for cx in range(cw):
-                    hx = min(int(cx * hm.width / cw), hm.width - 1)
-                    hy = min(int(cy * hm.height / ch), hm.height - 1)
-                    val = hm.elevations[hy][hx]
-                    norm = (val - min_e) / e_range
-                    r = int(80 + norm * 100)
-                    g = int(100 + norm * 120)
-                    b = int(60 + norm * 60)
-                    row.append(f"#{r:02x}{g:02x}{b:02x}")
-                img.put("{" + " ".join(row) + "}", to=(0, cy))
-
-            for wp in mf.waypoints.waypoints:
-                if "Start" in wp.name:
-                    px = int(wp.position.x * cw / hm.width)
-                    py = int(wp.position.y * ch / hm.height)
-                    self.canvas.create_oval(px - 7, py - 7, px + 7, py + 7,
-                                            fill=c["primary"], outline="white",
-                                            width=2)
-                    self.canvas.create_text(
-                        px, py - 14,
-                        text=wp.name.replace("Player_", "P").replace("_Start", ""),
-                        fill="white", font=("Segoe UI", 8, "bold"))
-
-        # Info text
         self.info_text.config(state="normal")
         self.info_text.delete("1.0", "end")
-
-        info = [
-            f"  {mf.world_info.map_name}",
-            f"  {hm.width} × {hm.height}  ({mf.world_info.weather.name.lower()})",
-            "",
-            f"  Textures ({len(mf.blend_tile_data.textures)})",
-        ]
-        for t in mf.blend_tile_data.textures[:5]:
-            info.append(f"    • {t.name}")
-        if len(mf.blend_tile_data.textures) > 5:
-            info.append(f"    + {len(mf.blend_tile_data.textures) - 5} more")
-
-        info += ["", f"  Objects ({len(mf.objects)})"]
-        type_counts: dict[str, int] = {}
-        for obj in mf.objects:
-            cat = _categorize_object(obj.type_name)
-            type_counts[cat] = type_counts.get(cat, 0) + 1
-        for cat, count in sorted(type_counts.items()):
-            info.append(f"    • {cat}: {count}")
-
-        info += ["", f"  Players ({len(mf.sides.players)})"]
-        for p in mf.sides.players:
-            if p.name:
-                info.append(f"    • {p.display_name or p.name}")
-
-        starts = [w for w in mf.waypoints.waypoints if "Start" in w.name]
-        if starts:
-            info += ["", f"  Spawn points: {len(starts)}"]
-
-        info += [
-            "",
-            f"  Waypoints: {len(mf.waypoints.waypoints)}",
-            f"  AI triggers: {len(mf.polygon_triggers)}",
-        ]
-
-        self.info_text.insert("1.0", "\n".join(info))
+        self.info_text.insert("1.0", "\n".join(_describe(self.generated, mf, self.current_map_name)))
         self.info_text.config(state="disabled")
 
     def _install(self):
@@ -638,41 +620,130 @@ class MapMakerApp:
         if not folder:
             return
 
-        dest = Path(folder) / self.current_map_name
-        dest.mkdir(parents=True, exist_ok=True)
-        self.current_map.save(dest / f"{self.current_map_name}.map")
-
-        from cnc_zh_map_maker.builder import MapBuilder
-        builder = MapBuilder.__new__(MapBuilder)
-        builder._width = self.current_map.height_map.width
-        builder._height = self.current_map.height_map.height
-        builder._base_elevation = 400
-        builder._generate_preview_tga(dest / f"{self.current_map_name}.tga")
-
-        self._set_status(f"Saved to {dest}", COLORS["success"])
+        path = save_map(self.current_map, self.current_map_name, folder)
+        self._set_status(f"Saved to {path.parent}", COLORS["success"])
 
     def run(self):
         self.root.mainloop()
 
 
+def _describe(generated: Optional[GeneratedMap], mf: MapFile, name: str) -> list[str]:
+    """Lines of the info panel: what the map holds and what the checks found."""
+    hm = mf.height_map
+    size = f"{mf.num_start_positions} players, {hm.playable_width} x {hm.playable_height} cells"
+    if generated is not None:
+        size += f", {generated.spec.theme}, {generated.spec.time_of_day}"
+    lines = [f"  {name}", f"  {size}", "", "  Checks (rules of the game)"]
+
+    issues = generated.issues if generated is not None else []
+    errors = [issue for issue in issues if issue.is_error]
+    warnings = [issue for issue in issues if not issue.is_error]
+    if errors:
+        lines.append(f"    ✗ {len(errors)} errors: the game may reject this map")
+    elif warnings:
+        lines.append(f"    ✓ valid, with {len(warnings)} warnings")
+    else:
+        lines.append("    ✓ valid, no warnings")
+    notes = [issue.message for issue in errors + warnings]
+    if generated is not None:
+        notes += [f"repair: {repair}" for repair in generated.repairs]
+        notes += [f"note: {note}" for note in generated.spec.notes]
+    for note in notes[:4]:
+        lines.append(f"    • {note[:100]}")
+    if len(notes) > 4:
+        lines.append(f"    • and {len(notes) - 4} more")
+
+    counts: dict[str, int] = {}
+    for obj in mf.objects:
+        if not obj.is_waypoint:
+            category = _categorize_object(obj.name)
+            counts[category] = counts.get(category, 0) + 1
+    lines += ["", f"  Objects ({sum(counts.values())})"]
+    for category, count in sorted(counts.items()):
+        lines.append(f"    • {category}: {count}")
+
+    textures = [tex.name for tex in mf.blend_tiles.texture_classes]
+    lines += [
+        "",
+        f"  Textures: {', '.join(textures[:4])}",
+        f"  Computer player: {len(mf.waypoint_links)} path links, {len(mf.polygon_triggers)} areas",
+    ]
+    return lines
+
+
 def _categorize_object(type_name: str) -> str:
     t = type_name.lower()
-    if "tree" in t or "bush" in t:
-        return "Trees/Vegetation"
-    if "rock" in t or "boulder" in t:
+    if t.startswith("tree") or t.startswith("bush"):
+        return "Trees and bushes"
+    if t.startswith("rock"):
         return "Rocks"
-    if "civ" in t or "house" in t:
-        return "Civilian Buildings"
-    if "tech" in t or "oil" in t or "hospital" in t:
-        return "Tech Buildings"
-    if "supply" in t:
-        return "Supply Docks"
-    if "barrel" in t or "crate" in t or "fence" in t or "lamp" in t:
-        return "Props"
-    return "Other"
+    if t.startswith("tech"):
+        return "Tech buildings"
+    if t == "supplydock":
+        return "Supply docks"
+    if t.startswith("supply"):
+        return "Supply piles"
+    return "Civilian buildings and props"
+
+
+SELF_TEST_DESCRIPTION = "4 players desert with a plateau and chokepoints"
+
+
+def self_test(out_dir: Path) -> dict:
+    """Check that the program works on this machine. Needs no network.
+
+    The check makes the window without showing it, makes a map with the code
+    behind the Generate button, saves the map and reads it back. The result
+    goes to ``self-test.json`` in ``out_dir``, because the Windows program has
+    no console to print to.
+    """
+    report: dict = {"ok": False, "python": sys.version.split()[0]}
+    app = None
+    try:
+        import anthropic  # AI mode needs the SDK inside the program
+
+        from cnc_zh_map_maker.validate import validate_map
+
+        report["anthropic"] = anthropic.__version__
+        app = MapMakerApp()
+        app.root.withdraw()
+        report["tk"] = str(app.root.tk.call("info", "patchlevel"))
+
+        app._generate_worker(SELF_TEST_DESCRIPTION, "")
+        kind, payload = app._results.get_nowait()
+        if kind != "ok":
+            raise RuntimeError(payload)
+        app._results.put((kind, payload))
+        app._poll_result()
+        app.root.update()
+
+        saved = save_map(app.current_map, app.current_map_name, out_dir)
+        issues = validate_map(MapFile.from_file(saved))
+        report["map"] = saved.name
+        report["players"] = app.current_map.num_start_positions
+        report["errors"] = [str(issue) for issue in issues if issue.is_error]
+        report["warnings"] = [str(issue) for issue in issues if not issue.is_error]
+        report["repairs"] = list(app.generated.repairs)
+        report["preview"] = saved.with_suffix(".tga").is_file()
+        report["ok"] = not report["errors"] and report["preview"]
+    except Exception:
+        report["error"] = traceback.format_exc()
+    finally:
+        if app is not None:
+            if app.temp_dir is not None:
+                shutil.rmtree(app.temp_dir, ignore_errors=True)
+            try:
+                app.root.destroy()
+            except tk.TclError:
+                pass
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "self-test.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+        sys.exit(0 if self_test(Path(sys.argv[2]))["ok"] else 1)
     app = MapMakerApp()
     app.run()
 

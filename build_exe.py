@@ -40,21 +40,28 @@ def build():
         "--add-data", f"{src_dir}{sep}cnc_zh_map_maker",
         # Hidden imports that PyInstaller might miss
         "--hidden-import", "cnc_zh_map_maker",
-        "--hidden-import", "cnc_zh_map_maker.map_file",
-        "--hidden-import", "cnc_zh_map_maker.builder",
-        "--hidden-import", "cnc_zh_map_maker.binary_io",
-        "--hidden-import", "cnc_zh_map_maker.data_model",
-        "--hidden-import", "cnc_zh_map_maker.refpack",
         "--hidden-import", "cnc_zh_map_maker.ai_generator",
-        "--hidden-import", "cnc_zh_map_maker.installer",
+        "--hidden-import", "cnc_zh_map_maker.builder",
+        "--hidden-import", "cnc_zh_map_maker.catalog",
+        "--hidden-import", "cnc_zh_map_maker.catalog_data",
+        "--hidden-import", "cnc_zh_map_maker.data_model",
+        "--hidden-import", "cnc_zh_map_maker.datachunk",
+        "--hidden-import", "cnc_zh_map_maker.generator",
         "--hidden-import", "cnc_zh_map_maker.gui",
+        "--hidden-import", "cnc_zh_map_maker.installer",
+        "--hidden-import", "cnc_zh_map_maker.map_file",
+        "--hidden-import", "cnc_zh_map_maker.preview",
+        "--hidden-import", "cnc_zh_map_maker.refpack",
+        "--hidden-import", "cnc_zh_map_maker.terrain",
+        "--hidden-import", "cnc_zh_map_maker.validate",
         "--hidden-import", "anthropic",
         "--collect-all", "anthropic",
         # Force-bundle Tcl/Tk runtime so the GUI actually launches on Windows.
         # Without this, _tkinter.pyd loads but the tcl86t.dll / tk86t.dll plus
         # the tcl/ and tk/ library folders are missing and import crashes at startup.
         "--collect-all", "tkinter",
-        # Drop heavy deps PyInstaller pulls in transitively but the app doesn't use
+        # Drop heavy packages that PyInstaller can pull in. The app only uses
+        # the standard library and the anthropic SDK.
         "--exclude-module", "numpy",
         "--exclude-module", "PIL",
         "--exclude-module", "Pillow",

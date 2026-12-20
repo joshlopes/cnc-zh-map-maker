@@ -7,10 +7,7 @@ name = "cnc-zh-map-maker"
 version = "0.1.0"
 description = "Command & Conquer: Generals Zero Hour map reader, writer, and generator"
 requires-python = ">=3.9"
-dependencies = [
-    "Pillow>=10.0",
-    "numpy>=1.24",
-]
+dependencies = []
 
 [project.optional-dependencies]
 dev = [
@@ -18,10 +15,10 @@ dev = [
     "pytest-cov",
 ]
 gui = [
-    "anthropic>=0.30",
+    "anthropic>=2.23",
 ]
 build = [
-    "anthropic>=0.30",
+    "anthropic>=2.23",
     "pyinstaller>=6.0",
 ]
 

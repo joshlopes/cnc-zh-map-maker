@@ -1,24 +1,46 @@
-"""Data model for C&C Generals Zero Hour map files.
+"""Data model of a C&C Generals Zero Hour map.
 
-Defines all the structured data types that represent map content.
+Every class mirrors a structure the game reads from a .map file. The field
+order and the names follow the game source so that the code can be checked
+against it (WorldHeightMap.cpp, SidesList.cpp, PolygonTrigger.cpp,
+Scripts.cpp, TerrainLogic.cpp).
+
+Units:
+    * One height map cell is MAP_XY_FACTOR (10) world units wide.
+    * One height step is MAP_HEIGHT_SCALE (0.625) world units.
+    * World position (0, 0) is the corner of the playable area. The border
+      cells lie at negative coordinates.
 """
 
 from __future__ import annotations
 
 import enum
+from array import array
 from dataclasses import dataclass, field
 
+from cnc_zh_map_maker.datachunk import PropertyDict
 
-# ── Enums ──────────────────────────────────────────────────────────────────
+MAP_XY_FACTOR = 10.0
+MAP_HEIGHT_SCALE = MAP_XY_FACTOR / 16.0
+MAX_PLAYER_COUNT = 16
+MAX_SLOTS = 8
 
-class MapWeatherType(enum.IntEnum):
-    NORMAL = 1
-    SNOWY = 2
+# Limits from WorldHeightMap.h
+NUM_SOURCE_TILES = 1024
+NUM_BLEND_TILES = 16192
+NUM_CLIFF_INFO = 32384
+NUM_TEXTURE_CLASSES = 256
+FLAG_VAL = 0x7ADA0000
+MAX_MAP_DIMENSION = 8192
+MAX_MAP_AREA = 4096 * 4096
+
+# Name of the object that marks a waypoint.
+WAYPOINT_OBJECT_NAME = "*Waypoints/Waypoint"
 
 
-class MapCompressionType(enum.IntEnum):
-    NONE = 0
-    REFPACK = 1
+class Weather(enum.IntEnum):
+    NORMAL = 0
+    SNOWY = 1
 
 
 class TimeOfDay(enum.IntEnum):
@@ -28,19 +50,33 @@ class TimeOfDay(enum.IntEnum):
     NIGHT = 4
 
 
-class Flammability(enum.IntEnum):
-    FIRE_RESISTANT = 0
-    GRASS = 1
-    HIGHLY_FLAMMABLE = 2
-    UNDEFINED = 3
+class Compression(enum.IntEnum):
+    """Values of the ``compression`` key of the world dict."""
+
+    NONE = 0
+    REFPACK = 1
+
+
+class ObjectFlags(enum.IntFlag):
+    """MapObject flags (MapObject.h)."""
+
+    DRAWS_IN_MIRROR = 0x001
+    ROAD_POINT1 = 0x002
+    ROAD_POINT2 = 0x004
+    ROAD_CORNER_ANGLED = 0x008
+    BRIDGE_POINT1 = 0x010
+    BRIDGE_POINT2 = 0x020
+    ROAD_CORNER_TIGHT = 0x040
+    ROAD_JOIN = 0x080
+    DONT_RENDER = 0x100
 
 
 class Faction(str, enum.Enum):
-    """Zero Hour factions."""
+    """Player templates of Zero Hour (PlayerTemplate.ini)."""
+
     USA = "FactionAmerica"
     CHINA = "FactionChina"
     GLA = "FactionGLA"
-    # Generals subfactions
     USA_AIR_FORCE = "FactionAmericaAirForceGeneral"
     USA_LASER = "FactionAmericaLaserGeneral"
     USA_SUPER_WEAPON = "FactionAmericaSuperWeaponGeneral"
@@ -54,251 +90,390 @@ class Faction(str, enum.Enum):
     OBSERVER = "FactionObserver"
 
 
-# ── WorldInfo ──────────────────────────────────────────────────────────────
+# ── HeightMapData ──────────────────────────────────────────────────────────
 
 @dataclass
-class WorldInfo:
-    """Map metadata."""
-    map_name: str = ""
-    weather: MapWeatherType = MapWeatherType.NORMAL
-    compression: MapCompressionType = MapCompressionType.NONE
+class HeightMap:
+    """Terrain heights, one byte per cell (chunk "HeightMapData").
 
-
-# ── HeightMap ──────────────────────────────────────────────────────────────
-
-@dataclass
-class HeightMapBorder:
-    """Border corner definition."""
-    x: int = 0
-    y: int = 0
-    corner1_x: int = 0  # v6+
-    corner1_y: int = 0  # v6+
-
-
-@dataclass
-class HeightMapData:
-    """Terrain elevation grid.
-
-    Elevations are u16 values scaled by ELEVATION_SCALE (0.0390625)
-    to get world-space heights. A value of 0x10 (16) is water level.
-    Max value 65535 = 2560 world units.
+    ``width`` and ``height`` include the border on both sides. ``data`` holds
+    ``width * height`` bytes, row by row: ``data[y * width + x]``.
     """
-    ELEVATION_SCALE = 0.0390625  # 1/25.6
 
     width: int = 0
     height: int = 0
-    border_width: int = 0
-    borders: list[HeightMapBorder] = field(default_factory=list)
-    elevations: list[list[int]] = field(default_factory=list)  # [y][x] of u16
+    border_size: int = 0
+    # Top-right corner of each playable area, in cells. The first one is the
+    # area the game uses. The lower-left corner is always (0, 0).
+    boundaries: list[tuple[int, int]] = field(default_factory=list)
+    data: bytearray = field(default_factory=bytearray)
+    version: int = 4
+
+    def get(self, x: int, y: int) -> int:
+        return self.data[y * self.width + x]
+
+    def set(self, x: int, y: int, value: int) -> None:
+        self.data[y * self.width + x] = max(0, min(255, int(value)))
+
+    def world_height(self, x: int, y: int) -> float:
+        """Height of a cell in world units."""
+        return self.data[y * self.width + x] * MAP_HEIGHT_SCALE
 
     @property
-    def area(self) -> int:
-        return self.width * self.height
+    def playable_width(self) -> int:
+        return self.width - 2 * self.border_size
 
-    def get_elevation(self, x: int, y: int) -> float:
-        """Get world-space elevation at grid position."""
-        return self.elevations[y][x] * self.ELEVATION_SCALE
-
-    def set_elevation(self, x: int, y: int, world_height: float) -> None:
-        """Set elevation from world-space height."""
-        self.elevations[y][x] = max(0, min(65535, int(world_height / self.ELEVATION_SCALE)))
+    @property
+    def playable_height(self) -> int:
+        return self.height - 2 * self.border_size
 
 
 # ── BlendTileData ──────────────────────────────────────────────────────────
 
 @dataclass
-class BlendTileTexture:
-    """A terrain texture definition."""
-    cell_start: int = 0
-    cell_count: int = 0
-    cell_size: int = 0
+class TextureClass:
+    """A terrain texture used by the map (TXTextureClass).
+
+    The texture file is cut in tiles of 64 pixels. ``width`` is the number of tiles on
+    one side, so the class owns ``width * width`` tiles starting at
+    ``first_tile``.
+    """
+
+    first_tile: int = 0
+    num_tiles: int = 0
+    width: int = 0
     name: str = ""
+    legacy: int = 0  # unused GDF flag, kept for byte-exact output
+
+
+@dataclass
+class BlendTileInfo:
+    """How one texture fades into a cell (TBlendTileInfo)."""
+
+    blend_ndx: int = 0
+    horiz: int = 0
+    vert: int = 0
+    right_diagonal: int = 0
+    left_diagonal: int = 0
+    inverted: int = 0
+    long_diagonal: int = 0
+    custom_blend_edge_class: int = -1
+
+
+@dataclass
+class CliffInfo:
+    """Custom texture coordinates of a cliff cell (TCliffInfo)."""
+
+    tile_index: int = 0
+    u0: float = 0.0
+    v0: float = 0.0
+    u1: float = 0.0
+    v1: float = 0.0
+    u2: float = 0.0
+    v2: float = 0.0
+    u3: float = 0.0
+    v3: float = 0.0
+    flip: int = 0
+    mutant: int = 0
+
+
+def _shorts() -> array:
+    return array("h")
 
 
 @dataclass
 class BlendTileData:
-    """Terrain texture and passability data."""
-    num_tiles: int = 0
-    textures: list[BlendTileTexture] = field(default_factory=list)
-    tiles: list[list[int]] = field(default_factory=list)  # [y][x] base texture indices
-    blends: list[list[int]] = field(default_factory=list)  # [y][x] blend values
-    three_way_blends: list[list[int]] = field(default_factory=list)
-    cliff_textures: list[list[int]] = field(default_factory=list)
-    impassable: list[list[bool]] = field(default_factory=list)
-    impassable_to_players: list[list[bool]] = field(default_factory=list)
-    impassable_to_air: list[list[bool]] = field(default_factory=list)
-    buildable: list[list[bool]] = field(default_factory=list)
-    flammability: list[list[Flammability]] = field(default_factory=list)
-    extra_passable: list[list[bool]] = field(default_factory=list)
+    """Terrain textures per cell (chunk "BlendTileData").
+
+    All four index arrays hold one signed 16 bit value per height map cell
+    (``width * height`` values, the same layout as HeightMap.data).
+
+    ``tile_ndxes``: ``(source_tile << 2) | quadrant``. The source tile is an
+    index into the tiles of all texture classes. The quadrant is
+    ``(y & 1) << 1 | (x & 1)``.
+
+    ``blend_tile_ndxes`` / ``extra_blend_tile_ndxes``: index into
+    ``blended_tiles``. 0 means no blend.
+
+    ``cliff_info_ndxes``: index into ``cliff_infos``. 0 means default mapping.
+
+    ``cell_cliff_state``: one bit per cell, set if the cell is a cliff that
+    ground units cannot pass. Each row takes ``cliff_row_bytes`` bytes.
+    """
+
+    tile_ndxes: array = field(default_factory=_shorts)
+    blend_tile_ndxes: array = field(default_factory=_shorts)
+    extra_blend_tile_ndxes: array = field(default_factory=_shorts)
+    cliff_info_ndxes: array = field(default_factory=_shorts)
+    cell_cliff_state: bytearray = field(default_factory=bytearray)
+    num_bitmap_tiles: int = 0
+    texture_classes: list[TextureClass] = field(default_factory=list)
+    num_edge_tiles: int = 0
+    edge_texture_classes: list[TextureClass] = field(default_factory=list)
+    # The file stores entries 1..n. Entry 0 is implicit ("no blend").
+    blended_tiles: list[BlendTileInfo] = field(default_factory=list)
+    # The file stores entries 1..n. Entry 0 is implicit (default mapping).
+    cliff_infos: list[CliffInfo] = field(default_factory=list)
+    version: int = 8
+    # Some maps store a count of 0 where WorldBuilder normally writes 1 for
+    # an empty list. Set these to keep such a file byte-exact.
+    zero_blended_count: bool = False
+    zero_cliff_count: bool = False
+
+    @property
+    def num_blended_tiles(self) -> int:
+        """The count the file stores: the entries plus the implicit entry 0."""
+        if self.zero_blended_count and not self.blended_tiles:
+            return 0
+        return len(self.blended_tiles) + 1
+
+    @property
+    def num_cliff_info(self) -> int:
+        """The count the file stores: the entries plus the implicit entry 0."""
+        if self.zero_cliff_count and not self.cliff_infos:
+            return 0
+        return len(self.cliff_infos) + 1
+
+    @staticmethod
+    def cliff_row_bytes(width: int, version: int = 8) -> int:
+        """Bytes per row of ``cell_cliff_state`` for a map of this width."""
+        return (width + 1) // 8 if version == 7 else (width + 7) // 8
 
 
 # ── Objects ────────────────────────────────────────────────────────────────
 
 @dataclass
-class Vec3:
+class MapObject:
+    """A thing placed on the map (chunk "Object").
+
+    Waypoints are objects too: the name is "*Waypoints/Waypoint" and the
+    properties hold ``waypointID`` and ``waypointName``.
+    """
+
     x: float = 0.0
     y: float = 0.0
     z: float = 0.0
-
-
-@dataclass
-class MapObject:
-    """A placed object on the map (building, unit, tree, prop, etc.)."""
-    position: Vec3 = field(default_factory=Vec3)
-    angle: float = 0.0  # Radians
-    type_name: str = ""
-    owner: str = ""  # Player name or empty for neutral
-    properties: dict[str, object] = field(default_factory=dict)
-    # Common properties from the Properties collection:
-    is_targetable: bool = True
-    is_enabled: bool = True
-    initial_health: float = 100.0
-    is_indestructible: bool = False
-    is_unsellable: bool = False
-    is_powered: bool = True
-
-
-# ── Waypoints ──────────────────────────────────────────────────────────────
-
-@dataclass
-class Waypoint:
-    """A named position on the map.
-
-    Special waypoint names:
-    - "Player_1_Start" through "Player_8_Start": spawn positions
-    - "SupplyCenter_N": supply dock locations
-    - Named paths for AI movement
-    """
+    angle: float = 0.0  # radians
+    flags: int = 0
     name: str = ""
-    position: Vec3 = field(default_factory=Vec3)
-    id: int = 0
+    props: PropertyDict = field(default_factory=PropertyDict)
+    version: int = 3
+
+    @property
+    def is_waypoint(self) -> bool:
+        from cnc_zh_map_maker.datachunk import DictType
+        return self.props.get_type("waypointID") == DictType.INT
+
+    @property
+    def waypoint_name(self) -> str:
+        return str(self.props.get("waypointName", ""))
+
+    @property
+    def waypoint_id(self) -> int:
+        return int(self.props.get("waypointID", 0))  # type: ignore[arg-type]
+
+    @property
+    def is_road_or_bridge(self) -> bool:
+        return bool(self.flags & 0x36)
 
 
-@dataclass
-class WaypointPath:
-    """A connection between waypoints for pathfinding."""
-    start_waypoint_id: int = 0
-    end_waypoint_id: int = 0
-
-
-@dataclass
-class WaypointsList:
-    waypoints: list[Waypoint] = field(default_factory=list)
-    paths: list[WaypointPath] = field(default_factory=list)
-
-
-# ── Players / Sides ───────────────────────────────────────────────────────
-
-@dataclass
-class Player:
-    """A player definition in the map."""
-    name: str = ""
-    display_name: str = ""
-    is_human: bool = False
-    faction: str = ""
-    allies: str = ""  # Space-separated player names
-    enemies: str = ""  # Space-separated player names
-    color: int = 0  # ARGB packed
-    is_skirmish: bool = True
-
+# ── Sides ──────────────────────────────────────────────────────────────────
 
 @dataclass
-class Team:
-    """An AI team definition."""
-    name: str = ""
-    owner: str = ""
-    is_singleton: bool = False
-    description: str = ""
+class BuildListEntry:
+    """A structure that an AI player builds (BuildListInfo)."""
 
-
-@dataclass
-class SidesList:
-    """All player and team definitions."""
-    players: list[Player] = field(default_factory=list)
-    teams: list[Team] = field(default_factory=list)
-
-
-# ── Lighting ──────────────────────────────────────────────────────────────
-
-@dataclass
-class ColorRGB:
-    r: float = 1.0
-    g: float = 1.0
-    b: float = 1.0
-
-
-@dataclass
-class ColorARGB:
-    a: int = 255
-    r: int = 0
-    g: int = 0
-    b: int = 0
-
-
-@dataclass
-class LightingConfiguration:
-    """Lighting settings for a time of day."""
-    ambient: ColorRGB = field(default_factory=ColorRGB)
-    sun_color: ColorRGB = field(default_factory=ColorRGB)
-    accent1_color: ColorRGB = field(default_factory=ColorRGB)
-    accent2_color: ColorRGB = field(default_factory=ColorRGB)
-    sun_direction: Vec3 = field(default_factory=lambda: Vec3(0.5, 0.5, -0.7))
-
-
-@dataclass
-class GlobalLighting:
-    """Map lighting settings across all times of day."""
-    time: TimeOfDay = TimeOfDay.AFTERNOON
-    configurations: dict[TimeOfDay, LightingConfiguration] = field(default_factory=dict)
-    shadow_color: ColorARGB = field(default_factory=lambda: ColorARGB(128, 0, 0, 0))
-
-
-# ── Polygon Triggers ──────────────────────────────────────────────────────
-
-@dataclass
-class PolygonTrigger:
-    """A polygonal area trigger on the map."""
-    name: str = ""
-    layer: str = ""
-    id: int = 0
-    points: list[tuple[float, float]] = field(default_factory=list)  # (x, y) pairs
-    is_water: bool = False
-    is_river: bool = False
+    building_name: str = ""
+    template_name: str = ""
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    angle: float = 0.0
+    initially_built: int = 0
+    num_rebuilds: int = 0
+    script: str = ""
+    health: int = 100
+    whiner: int = 1
+    unsellable: int = 0
+    repairable: int = 1
 
 
 # ── Scripts ────────────────────────────────────────────────────────────────
 
+PARAMETER_COORD3D = 16
+
+
 @dataclass
-class ScriptCondition:
-    condition_type: str = "CONDITION_TRUE"
-    parameters: list[object] = field(default_factory=list)
+class Parameter:
+    """One argument of a script condition or action."""
+
+    type: int = 0
+    int_value: int = 0
+    real_value: float = 0.0
+    string_value: str = ""
+    coord: tuple[float, float, float] | None = None  # only for COORD3D
+
+
+@dataclass
+class Condition:
+    type: int = 0
+    name: str = ""  # internal name, e.g. "CONDITION_TRUE" (version 4)
+    params: list[Parameter] = field(default_factory=list)
+    version: int = 4
+
+
+@dataclass
+class OrCondition:
+    """Conditions that must all be true. A script is true if any OR is true."""
+
+    conditions: list[Condition] = field(default_factory=list)
+    version: int = 1
 
 
 @dataclass
 class ScriptAction:
-    action_type: str = "NO_OP"
-    parameters: list[object] = field(default_factory=list)
+    type: int = 0
+    name: str = ""  # internal name, e.g. "NO_OP" (version 2)
+    params: list[Parameter] = field(default_factory=list)
+    version: int = 2
 
 
 @dataclass
 class Script:
     name: str = ""
-    is_active: bool = True
-    is_subroutine: bool = False
-    deactivate_upon_success: bool = False
-    conditions: list[ScriptCondition] = field(default_factory=list)
+    comment: str = ""
+    condition_comment: str = ""
+    action_comment: str = ""
+    is_active: int = 1
+    is_one_shot: int = 1
+    easy: int = 1
+    normal: int = 1
+    hard: int = 1
+    is_subroutine: int = 0
+    delay_evaluation_seconds: int = 0
+    conditions: list[OrCondition] = field(default_factory=list)
     actions: list[ScriptAction] = field(default_factory=list)
     false_actions: list[ScriptAction] = field(default_factory=list)
+    version: int = 2
 
 
 @dataclass
 class ScriptGroup:
     name: str = ""
-    is_active: bool = True
-    is_subroutine: bool = False
+    is_active: int = 1
+    is_subroutine: int = 0
     scripts: list[Script] = field(default_factory=list)
+    version: int = 2
 
 
 @dataclass
-class PlayerScriptsList:
-    script_groups: list[ScriptGroup] = field(default_factory=list)
+class ScriptList:
+    """All scripts of one player."""
+
+    scripts: list[Script] = field(default_factory=list)
+    groups: list[ScriptGroup] = field(default_factory=list)
+    version: int = 1
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.scripts and not self.groups
+
+
+@dataclass
+class Side:
+    """A player defined in the map (SidesInfo)."""
+
+    props: PropertyDict = field(default_factory=PropertyDict)
+    build_list: list[BuildListEntry] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        return str(self.props.get("playerName", ""))
+
+    @property
+    def faction(self) -> str:
+        return str(self.props.get("playerFaction", ""))
+
+
+@dataclass
+class Team:
+    props: PropertyDict = field(default_factory=PropertyDict)
+
+    @property
+    def name(self) -> str:
+        return str(self.props.get("teamName", ""))
+
+    @property
+    def owner(self) -> str:
+        return str(self.props.get("teamOwner", ""))
+
+
+@dataclass
+class SidesList:
+    """Players, teams and scripts (chunk "SidesList")."""
+
+    sides: list[Side] = field(default_factory=list)
+    teams: list[Team] = field(default_factory=list)
+    # One script list per side, in the same order as ``sides``.
+    script_lists: list[ScriptList] = field(default_factory=list)
+    version: int = 3
+    scripts_version: int = 5
+
+
+# ── Polygon triggers ───────────────────────────────────────────────────────
+
+@dataclass
+class PolygonTrigger:
+    """A named area, or a water area (chunk "PolygonTriggers").
+
+    Points are integer world coordinates. For a water area, ``z`` of the
+    points is the water height.
+    """
+
+    name: str = ""
+    layer_name: str = ""
+    id: int = 0
+    is_water: int = 0
+    is_river: int = 0
+    river_start: int = 0
+    points: list[tuple[int, int, int]] = field(default_factory=list)
+
+
+# ── Lighting ───────────────────────────────────────────────────────────────
+
+@dataclass
+class Light:
+    """One directional light (GlobalData::TerrainLighting)."""
+
+    ambient: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    diffuse: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    light_pos: tuple[float, float, float] = (0.0, 0.0, -1.0)
+
+
+def _three_lights() -> list[Light]:
+    return [Light(), Light(), Light()]
+
+
+@dataclass
+class TimeOfDayLighting:
+    """The lights of one time of day: 3 for terrain and 3 for objects."""
+
+    terrain: list[Light] = field(default_factory=_three_lights)
+    objects: list[Light] = field(default_factory=_three_lights)
+
+
+def _four_times() -> list[TimeOfDayLighting]:
+    return [TimeOfDayLighting() for _ in range(4)]
+
+
+@dataclass
+class GlobalLighting:
+    """Lighting of the map (chunk "GlobalLighting").
+
+    ``times`` holds morning, afternoon, evening and night, in this order.
+    """
+
+    time_of_day: int = TimeOfDay.AFTERNOON
+    times: list[TimeOfDayLighting] = field(default_factory=_four_times)
+    shadow_color: int | None = 0x7FA0A0A0
+    version: int = 3
