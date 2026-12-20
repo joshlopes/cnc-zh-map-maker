@@ -1,10 +1,12 @@
-"""CLI for C&C Generals Zero Hour map tools.
+"""Command line tool for Zero Hour maps.
 
-Usage:
-    zh-map info <map_file>           Show map summary
-    zh-map dump <map_file>           Dump raw section info
-    zh-map create <name> [options]   Create a new map from presets
-    zh-map preview <map_file>        Generate heightmap preview image
+    zh-map info <map>               Show what a map contains
+    zh-map dump <map> [--json]      List the chunks of a map file
+    zh-map validate <map>...        Check maps against the rules of the game
+    zh-map roundtrip <map or dir>   Read, write and compare byte for byte
+    zh-map create <name> [options]  Generate a new skirmish map
+    zh-map preview <map> [-o file]  Write a picture of a map (.png or .tga)
+    zh-map names textures|objects   List the names known from real maps
 """
 
 from __future__ import annotations
@@ -14,189 +16,279 @@ import json
 import sys
 from pathlib import Path
 
+from cnc_zh_map_maker import generator, refpack
+from cnc_zh_map_maker.datachunk import ChunkReader, MapFormatError
 from cnc_zh_map_maker.map_file import MapFile
-from cnc_zh_map_maker.builder import MapBuilder, MapSize, TerrainPreset, LightingPreset
-from cnc_zh_map_maker.data_model import MapWeatherType
+from cnc_zh_map_maker.refpack import CompressionError
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="C&C Generals Zero Hour Map Tool",
-        prog="zh-map",
-    )
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="zh-map", description="C&C Generals Zero Hour map tool")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # info command
-    info_p = sub.add_parser("info", help="Show map file summary")
-    info_p.add_argument("map_file", help="Path to .map file")
+    info = sub.add_parser("info", help="show what a map contains")
+    info.add_argument("map_file")
 
-    # dump command
-    dump_p = sub.add_parser("dump", help="Dump raw asset sections")
-    dump_p.add_argument("map_file", help="Path to .map file")
-    dump_p.add_argument("--json", action="store_true", help="Output as JSON")
+    dump = sub.add_parser("dump", help="list the chunks of a map file")
+    dump.add_argument("map_file")
+    dump.add_argument("--json", action="store_true", help="print JSON")
 
-    # create command
-    create_p = sub.add_parser("create", help="Create a new map")
-    create_p.add_argument("name", help="Map name")
-    create_p.add_argument("--size", choices=[s.name for s in MapSize], default="SMALL_2P")
-    create_p.add_argument("--terrain", default="desert", help="Base terrain preset")
-    create_p.add_argument("--weather", choices=["normal", "snowy"], default="normal")
-    create_p.add_argument("--players", type=int, default=2, help="Number of players (2-8)")
-    create_p.add_argument("--output", "-o", default=".", help="Output directory")
-    create_p.add_argument("--compress", action="store_true", help="RefPack compress output")
+    validate = sub.add_parser("validate", help="check maps against the rules of the game")
+    validate.add_argument("map_files", nargs="+")
+    validate.add_argument("--strict", action="store_true", help="fail on warnings too")
 
-    # preview command
-    preview_p = sub.add_parser("preview", help="Generate heightmap preview")
-    preview_p.add_argument("map_file", help="Path to .map file")
-    preview_p.add_argument("--output", "-o", help="Output PNG path")
+    roundtrip = sub.add_parser("roundtrip", help="read, write and compare byte for byte")
+    roundtrip.add_argument("paths", nargs="+", help="map files or folders")
 
-    args = parser.parse_args()
+    create = sub.add_parser(
+        "create",
+        help="generate a new skirmish map",
+        description="Generate a skirmish map from options. The options need no AI. "
+        "Without an option, a map has 2 players, grass, rolling ground and a hill in the middle.",
+    )
+    create.add_argument("name", nargs="?", default="", help='without a name, the options give one, such as "Desert Plateau 4P"')
+    basics = create.add_argument_group("the map")
+    basics.add_argument("--players", type=int, choices=range(2, 9), metavar="2..8")
+    basics.add_argument("--theme", "--terrain", dest="theme", type=str.lower, choices=sorted(generator.THEMES))
+    basics.add_argument("--size", help="small, medium, large, WIDTHxHEIGHT in cells, or a preset name")
+    basics.add_argument("--time", dest="time_of_day", type=str.lower, choices=list(generator.TIMES))
+    basics.add_argument("--layout", type=str.lower, choices=generator.LAYOUTS, help="where the bases are")
+    basics.add_argument("--seed", type=int, help="another seed changes the small details")
+    features = create.add_argument_group("terrain and objects")
+    features.add_argument("--ground", type=str.lower, choices=list(generator.GROUNDS))
+    features.add_argument("--middle", type=str.lower, choices=generator.MIDDLES, help="the centre of the map")
+    features.add_argument("--chokepoints", action="store_true", help="a wall with a gap between each two bases")
+    features.add_argument("--forests", action="store_true", help="woods between the bases")
+    features.add_argument("--rocks", action="store_true", help="rock fields between the bases")
+    features.add_argument("--village", action="store_true", help="civilian buildings that infantry can enter")
+    features.add_argument("--trees", type=str.lower, choices=list(generator.TREE_AMOUNTS), help="loose trees")
+    features.add_argument("--supplies", type=int, choices=(1, 2, 3), help="supply docks for each player")
+    features.add_argument("--oil", type=int, choices=(0, 1, 2), help="oil derricks for each player")
+    features.add_argument("--no-center-tech", action="store_true", help="no tech building in the middle")
+    sources = create.add_argument_group("other ways to say what the map is")
+    sources.add_argument("--describe", metavar="TEXT", help="keywords in a text set the options; other options win")
+    sources.add_argument("--api-key", default="", help="Anthropic API key: Claude reads --describe")
+    sources.add_argument("--spec", metavar="FILE", help="read a full map spec from a JSON file")
+    output = create.add_argument_group("output")
+    output.add_argument("--output", "-o", default=".", help="folder that gets <name>/<name>.map")
+    output.add_argument("--compress", action="store_true", help="write a RefPack compressed file")
+    output.add_argument("--print-spec", action="store_true", help="print the map spec as JSON")
 
-    if args.command == "info":
-        cmd_info(args)
-    elif args.command == "dump":
-        cmd_dump(args)
-    elif args.command == "create":
-        cmd_create(args)
-    elif args.command == "preview":
-        cmd_preview(args)
+    preview = sub.add_parser("preview", help="write a picture of a map")
+    preview.add_argument("map_file")
+    preview.add_argument("--output", "-o", help="output file, .png (default) or .tga")
+    preview.add_argument("--size", type=int, default=512, help="pixels, for .png")
 
+    names = sub.add_parser("names", help="list the names known from real maps")
+    names.add_argument("kind", choices=["textures", "objects"])
+    names.add_argument("prefix", nargs="?", default="")
 
-def cmd_info(args):
-    mf = MapFile.from_file(args.map_file)
-    print(mf.summary())
-
-
-def cmd_dump(args):
-    from cnc_zh_map_maker.binary_io import MapReader
-    from cnc_zh_map_maker import refpack
-
-    data = Path(args.map_file).read_bytes()
-    compressed = refpack.is_refpack_compressed(data)
-    if compressed:
-        data = refpack.decompress(data)
-
-    reader = MapReader(data)
-    reader.read_string_dictionary()
-
-    sections = []
-    print(f"File: {args.map_file}")
-    print(f"Size: {Path(args.map_file).stat().st_size} bytes")
-    print(f"Compressed: {compressed}")
-    print(f"Decompressed: {len(data)} bytes")
-    print(f"\nString dictionary ({len(reader.asset_names)} entries):")
-    for idx in sorted(reader.asset_names.keys()):
-        print(f"  [{idx:3d}] {reader.asset_names[idx]}")
-
-    print(f"\nAsset chunks:")
-    while reader.remaining() >= 10:
-        header = reader.read_asset_header()
-        if header is None:
-            break
-        section = {
-            "name": header.asset_name,
-            "index": header.asset_index,
-            "version": header.version,
-            "size": header.data_size,
-            "offset": header.data_start,
-        }
-        sections.append(section)
-        print(f"  {header.asset_name:30s} v{header.version:2d}  {header.data_size:8d} bytes  @{header.data_start}")
-        reader.skip_asset(header)
-
-    if args.json:
-        print(json.dumps(sections, indent=2))
-
-
-def cmd_create(args):
-    size = MapSize[args.size]
-    terrain_map = {
-        "desert": TerrainPreset.DESERT,
-        "grass": TerrainPreset.GRASS,
-        "snow": TerrainPreset.SNOW,
-        "dirt": TerrainPreset.DIRT,
-        "urban": TerrainPreset.URBAN,
-        "sand": TerrainPreset.SAND,
-        "rock": TerrainPreset.ROCK,
-    }
-    terrain = terrain_map.get(args.terrain.lower(), TerrainPreset.DESERT)
-    weather = MapWeatherType.SNOWY if args.weather == "snowy" else MapWeatherType.NORMAL
-
-    builder = MapBuilder(args.name, size=size, weather=weather)
-    builder.set_terrain(terrain)
-
-    if weather == MapWeatherType.SNOWY:
-        builder.set_lighting(LightingPreset.SNOW_OVERCAST)
-
-    # Auto-place player starts
-    w, h = size.value
-    margin = w // 5
-    positions = _generate_player_positions(args.players, w, h, margin)
-    builder.add_skirmish_players(args.players, positions)
-
-    # Add supply docks near each player
-    for i, pos in enumerate(positions):
-        offset_x = 20 if pos[0] < w / 2 else -20
-        builder.add_supply_dock(i + 1, (pos[0] + offset_x, pos[1]))
-
-    path = builder.build_and_save(args.output, compress=args.compress)
-    print(f"Created map: {path}")
-
-
-def _generate_player_positions(
-    num_players: int,
-    width: int,
-    height: int,
-    margin: int,
-) -> list[tuple[float, float]]:
-    """Generate evenly-spaced player positions."""
-    import math
-
-    cx, cy = width / 2, height / 2
-    radius = min(width, height) / 2 - margin
-
-    positions = []
-    for i in range(num_players):
-        angle = (2 * math.pi * i / num_players) - math.pi / 2
-        x = cx + radius * math.cos(angle)
-        y = cy + radius * math.sin(angle)
-        positions.append((x, y))
-
-    return positions
-
-
-def cmd_preview(args):
+    args = parser.parse_args(argv)
+    handler = {
+        "info": cmd_info,
+        "dump": cmd_dump,
+        "validate": cmd_validate,
+        "roundtrip": cmd_roundtrip,
+        "create": cmd_create,
+        "preview": cmd_preview,
+        "names": cmd_names,
+    }[args.command]
     try:
-        from PIL import Image
-        import numpy as np
-    except ImportError:
-        print("Preview requires Pillow and numpy: pip install Pillow numpy")
-        sys.exit(1)
+        return handler(args)
+    except (MapFormatError, CompressionError) as exc:
+        print(f"error: not a valid map file: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
-    mf = MapFile.from_file(args.map_file)
-    hm = mf.height_map
 
-    if not hm.elevations:
-        print("No heightmap data found")
-        sys.exit(1)
+def cmd_info(args: argparse.Namespace) -> int:
+    map_file = MapFile.from_file(args.map_file)
+    print(map_file.summary())
+    return 0
 
-    # Convert to numpy array
-    arr = np.array(hm.elevations, dtype=np.float32)
-    arr = arr * hm.ELEVATION_SCALE
 
-    # Normalize to 0-255
-    min_v, max_v = arr.min(), arr.max()
-    if max_v > min_v:
-        arr = (arr - min_v) / (max_v - min_v) * 255
+def cmd_dump(args: argparse.Namespace) -> int:
+    raw = Path(args.map_file).read_bytes()
+    tag = refpack.compression_tag(raw)
+    data = refpack.decompress(raw) if tag else raw
+    reader = ChunkReader(data)
+    chunks = []
+    while not reader.at_end_of_file():
+        info = reader.open_chunk()
+        chunks.append({"name": info.name, "version": info.version, "size": info.size, "offset": info.start})
+        reader.skip_chunk()
+    report = {
+        "file": str(args.map_file),
+        "file_bytes": len(raw),
+        "compression": tag.rstrip(b"\x00").decode("latin-1") if tag else None,
+        "data_bytes": len(data),
+        "names": [reader.names[ident] for ident in reader.toc_ids],
+        "chunks": chunks,
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"File: {report['file']} ({report['file_bytes']} bytes)")
+    print(f"Compression: {report['compression'] or 'none'} ({report['data_bytes']} bytes of data)")
+    print(f"Names in the table of contents: {len(report['names'])}")
+    print("Chunks:")
+    for chunk in chunks:
+        print(f"  {chunk['name']:18s} v{chunk['version']:<2d} {chunk['size']:9d} bytes  @{chunk['offset']}")
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    from cnc_zh_map_maker.validate import validate_map
+
+    failed = False
+    for path in args.map_files:
+        try:
+            issues = validate_map(MapFile.from_file(path))
+        except (MapFormatError, CompressionError) as exc:
+            print(f"{path}: FAIL (cannot read: {exc})")
+            failed = True
+            continue
+        errors = [issue for issue in issues if issue.is_error]
+        warnings = [issue for issue in issues if not issue.is_error]
+        bad = bool(errors) or (args.strict and bool(warnings))
+        failed = failed or bad
+        print(f"{path}: {'FAIL' if bad else 'OK'} ({len(errors)} errors, {len(warnings)} warnings)")
+        for issue in issues:
+            print(f"  {issue}")
+    return 1 if failed else 0
+
+
+def cmd_roundtrip(args: argparse.Namespace) -> int:
+    files: list[Path] = []
+    for raw_path in args.paths:
+        path = Path(raw_path)
+        files.extend(sorted(path.rglob("*.map")) if path.is_dir() else [path])
+    different = 0
+    for path in files:
+        raw = path.read_bytes()
+        try:
+            data = refpack.decompress(raw) if refpack.is_compressed(raw) else raw
+            same = MapFile.from_bytes(data).to_bytes() == data
+        except (MapFormatError, CompressionError) as exc:
+            print(f"{path}: cannot read: {exc}")
+            different += 1
+            continue
+        if not same:
+            print(f"{path}: the written file differs")
+            different += 1
+    print(f"{len(files) - different} of {len(files)} maps are the same byte for byte after read and write")
+    return 1 if different else 0
+
+
+# Options of "create" that place features. They need the options path.
+_FEATURE_FLAGS = (
+    "ground", "middle", "chokepoints", "forests", "rocks", "village", "trees", "supplies", "oil", "no_center_tech",
+)
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    from cnc_zh_map_maker.builder import safe_map_name, save_map
+    from cnc_zh_map_maker.generator import MapOptions, MapSpec, build_map, options_from_text, spec_from_options
+
+    size_word, size_value = None, None
+    if args.size:
+        text = args.size.lower()
+        if text in generator.SIZE_WORDS:
+            size_word = "medium" if text == "auto" else text
+        elif "x" in text and text.replace("x", "").isdigit():
+            width, height = text.split("x")
+            size_value = [int(width), int(height)]
+        else:
+            size_value = args.size          # a preset name
+
+    if args.spec or (args.describe and args.api_key):
+        # A full spec from a file or from the model. It has its own features.
+        used = ["--" + flag.replace("_", "-") for flag in _FEATURE_FLAGS if getattr(args, flag) is not None and getattr(args, flag) is not False]
+        if used:
+            source = "--spec" if args.spec else "--api-key"
+            print(f"error: {', '.join(used)} cannot change a spec from {source}", file=sys.stderr)
+            return 2
+        if args.spec:
+            data = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        else:
+            from cnc_zh_map_maker.ai_generator import MapGenerationError, spec_from_description
+            try:
+                data = spec_from_description(args.describe, args.api_key).to_dict()
+            except MapGenerationError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+        # Options on the command line win over the spec.
+        for key in ("players", "theme", "time_of_day", "layout", "seed"):
+            value = getattr(args, key)
+            if value is not None:
+                data[key] = value
+        if size_word or size_value:
+            data["size"] = size_word or size_value
+        elif args.players is not None:
+            data.pop("size", None)     # the size follows the number of players
+        spec = MapSpec.from_dict(data)
     else:
-        arr = np.full_like(arr, 128)
+        # Options, with the keywords of a description as their first values.
+        options = options_from_text(args.describe) if args.describe else MapOptions()
+        for key in ("players", "theme", "time_of_day", "layout", "seed", "ground", "middle", "trees", "supplies", "oil"):
+            value = getattr(args, key)
+            if value is not None:
+                setattr(options, key, value)
+        for key in ("chokepoints", "forests", "rocks", "village"):
+            if getattr(args, key):
+                setattr(options, key, True)
+        if args.no_center_tech:
+            options.center_tech = False
+        if size_word:
+            options.size = size_word
+        spec = spec_from_options(options)
+        if size_value:
+            spec.size = MapSpec.from_dict({"players": spec.players, "size": size_value}).size or spec.size
 
-    img = Image.fromarray(arr.astype(np.uint8), mode="L")
+    if args.name:
+        spec.name = safe_map_name(args.name)
+    generated = build_map(spec)
+    if args.print_spec:
+        print(json.dumps(spec.to_dict(), indent=2))
+    for note in spec.notes:
+        print(f"note: {note}")
+    for repair in generated.repairs:
+        print(f"repair: {repair}")
+    for issue in generated.issues:
+        print(f"  {issue}")
+    path = save_map(generated.map_file, generated.name, args.output, compress=args.compress)
+    hm = generated.map_file.height_map
+    print(
+        f"Wrote {path} ({path.stat().st_size} bytes): {spec.players} players, "
+        f"{hm.playable_width}x{hm.playable_height} cells, theme {spec.theme}"
+    )
+    print(f"Copy the folder {path.parent} to the Maps folder of Zero Hour to play it.")
+    return 1 if any(issue.is_error for issue in generated.issues) else 0
 
-    output = args.output or Path(args.map_file).with_suffix(".png")
-    img.save(output)
-    print(f"Preview saved: {output}")
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    from cnc_zh_map_maker.preview import preview_png_bytes, preview_tga_bytes
+
+    map_file = MapFile.from_file(args.map_file)
+    out = Path(args.output) if args.output else Path(args.map_file).with_suffix(".png")
+    if out.suffix.lower() == ".tga":
+        out.write_bytes(preview_tga_bytes(map_file))
+    else:
+        out.write_bytes(preview_png_bytes(map_file, max(16, min(args.size, 2048))))
+    print(f"Wrote {out}")
+    return 0
+
+
+def cmd_names(args: argparse.Namespace) -> int:
+    from cnc_zh_map_maker import catalog
+
+    names = catalog.known_textures(args.prefix) if args.kind == "textures" else catalog.known_objects(args.prefix)
+    for name in names:
+        print(name)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

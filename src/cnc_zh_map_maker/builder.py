@@ -1,16 +1,31 @@
-"""High-level map builder API for creating C&C Generals Zero Hour maps.
+"""High-level API to create C&C Generals Zero Hour skirmish maps.
 
 Usage:
-    builder = MapBuilder("My Desert Map", size=MapSize.LARGE_4P)
-    builder.set_terrain("AsphaltType1")
-    builder.add_hill(center=(200, 200), radius=50, height=30.0)
-    builder.add_player_start(1, (100, 100))
-    builder.add_player_start(2, (300, 300))
-    builder.add_supply_dock(1, (120, 100))
-    builder.add_supply_dock(2, (280, 300))
-    builder.add_object("CivBuilding_SmallHouse", (200, 150))
-    map_file = builder.build()
-    map_file.save("maps/My Desert Map/My Desert Map.map")
+    builder = MapBuilder("Desert Clash", size=MapSize.SMALL_2P)
+    builder.set_terrain(TerrainPreset.DESERT)
+    builder.add_player_start(1, (30, 30))
+    builder.add_player_start(2, (120, 120))
+    builder.add_supply_dock(1, (44, 30))
+    builder.add_supply_dock(2, (106, 120))
+    builder.add_hill(center=(75, 75), radius=30, height=15.0)
+    builder.add_trees((50, 50, 100, 100), count=20, seed=42)
+    builder.build_and_save("output/")
+
+Coordinates
+    All positions are in cells of the playable area. (0, 0) is the lower-left
+    corner, x goes east and y goes north. One cell is 10 world units; a
+    command center is about 12 cells wide. Heights are in world units.
+
+What the builder adds without a request
+    * A border of hidden terrain around the playable area.
+    * The players a skirmish game needs: neutral, civilian and one side for
+      each army. The game gives its skirmish scripts only to sides with
+      these names.
+    * For each start position: a flat base area, the attack paths of the
+      computer player (Center, Flank, Backdoor) and its two perimeter areas.
+    * The cliff flag of every cell: set where the final ground is too steep
+      for units, and on the walls made with ``cliff=True``.
+    * Blends between the terrain textures.
 """
 
 from __future__ import annotations
@@ -18,226 +33,309 @@ from __future__ import annotations
 import enum
 import math
 import random
-from dataclasses import dataclass
+import re
+from array import array
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from cnc_zh_map_maker import terrain
+from cnc_zh_map_maker.catalog import texture_shape
+from cnc_zh_map_maker.datachunk import PropertyDict
 from cnc_zh_map_maker.data_model import (
+    MAP_HEIGHT_SCALE,
+    MAP_XY_FACTOR,
+    MAX_SLOTS,
+    NUM_SOURCE_TILES,
+    WAYPOINT_OBJECT_NAME,
     BlendTileData,
-    BlendTileTexture,
-    ColorARGB,
-    ColorRGB,
-    Faction,
     GlobalLighting,
-    HeightMapBorder,
-    HeightMapData,
-    LightingConfiguration,
-    MapCompressionType,
+    HeightMap,
+    Light,
     MapObject,
-    MapWeatherType,
-    Player,
-    PlayerScriptsList,
     PolygonTrigger,
+    ScriptList,
+    Side,
     SidesList,
     Team,
+    TextureClass,
     TimeOfDay,
-    Vec3,
-    Waypoint,
-    WaypointPath,
-    WaypointsList,
-    WorldInfo,
+    TimeOfDayLighting,
+    Weather,
 )
 from cnc_zh_map_maker.map_file import MapFile
 
+DEFAULT_BORDER = 30        # cells; the most common value in real maps
+DEFAULT_BASE_HEIGHT = 10.0  # world units; WorldBuilder starts a map at 16 steps
+MAX_HEIGHT = 255 * MAP_HEIGHT_SCALE
+MAX_TEXTURES = 64
+
 
 class MapSize(enum.Enum):
-    """Standard map sizes (width x height in heightmap cells)."""
-    TINY_2P = (100, 100)       # ~Small 1v1
-    SMALL_2P = (150, 150)      # Standard 1v1
-    MEDIUM_2P = (200, 200)     # Large 1v1
-    MEDIUM_4P = (250, 250)     # Standard 2v2
-    LARGE_4P = (300, 300)      # Large 2v2
-    LARGE_8P = (400, 400)      # Standard 4v4
-    HUGE_8P = (500, 500)       # Large 4v4
+    """Playable size in cells (width, height). One cell is 10 world units."""
+
+    TINY_2P = (100, 100)
+    SMALL_2P = (150, 150)
+    MEDIUM_2P = (200, 200)
+    MEDIUM_4P = (250, 250)
+    LARGE_4P = (300, 300)
+    LARGE_8P = (400, 400)
+    HUGE_8P = (500, 500)
 
 
-class TerrainPreset(str, enum.Enum):
-    """Common terrain texture presets."""
-    DESERT = "AsphaltType1"
-    GRASS = "GrassType1"
-    SNOW = "SnowType1"
-    DIRT = "CliffType2"
-    URBAN = "AsphaltType2"
-    SAND = "SandType1"
-    ROCK = "RockType1"
-    MUD = "MudType1"
+@dataclass(frozen=True)
+class Theme:
+    """Textures and plants that fit together. All names come from real maps."""
+
+    base: str
+    patch: str
+    cliff: str
+    trees: tuple[str, ...]
+    bushes: tuple[str, ...]
+    rocks: tuple[str, ...]
+
+
+_ROCKS = ("Rocks1", "Rocks2", "Rocks3", "Rocks4", "RockClusterSmall01", "RockClusterMedium01")
+_BROWN_ROCKS = ("Rocks1Brown", "Rocks2Brown", "Rocks3Brown", "RockClusterSmall01", "RockClusterMedium01")
+_SNOW_ROCKS = ("RockClusterSmallSnow01", "RockClusterMediumSnow01", "RockClusterLargeSnow01")
+_PALMS = ("TreePalm1", "TreePalm1short", "TreePalm2", "TreePalm2short", "TreePalm03", "TreePalm04")
+_LEAF_TREES = (
+    "TreeDogwood1", "TreeDogwood2", "TreeDogwood3", "TreeDogwood4",
+    "TreeDogwood5", "TreeDogwood6", "TreeDogwood7", "TreeDogwood8",
+)
+_SNOW_TREES = ("TreePineSnow", "TreePine3snow", "TreePine5snow", "TreePine5snow2", "TreeSpruceSnow")
+_PINES = ("TreePine", "TreePine2", "TreePine3", "TreePine5", "TreeSpruce", "TreeSpruce2")
+_BUSHES = ("Bush01", "Bush03", "Bush06", "Bush07", "Bush10", "Bush11")
+_SNOW_BUSHES = ("Bush12Snow", "Bush13Snow", "Bush14Snow")
+
+
+class TerrainPreset(enum.Enum):
+    """Ready-made terrain themes."""
+
+    DESERT = Theme("SandMediumType9", "SandType6", "RocksType2", _PALMS, _BUSHES, _BROWN_ROCKS)
+    GRASS = Theme("GrassMediumType35", "GrassMediumType30", "RocksType2", _LEAF_TREES, _BUSHES, _ROCKS)
+    SNOW = Theme("SnowType6", "SnowType5", "RocksMediumType1Snow", _SNOW_TREES, _SNOW_BUSHES, _SNOW_ROCKS)
+    DIRT = Theme("DirtMediumType5", "DirtMediumType12", "RocksType2", _PINES, _BUSHES, _BROWN_ROCKS)
+    URBAN = Theme("ConcreteType4", "AsphaltType3", "RocksType1", _LEAF_TREES, _BUSHES, _ROCKS)
+    SAND = Theme("SandType6", "SandMediumType11", "RocksType7", _PALMS, _BUSHES, _BROWN_ROCKS)
+    ROCK = Theme("RocksType2", "RocksType7", "RocksType1", _PINES, _BUSHES, _ROCKS)
+    MUD = Theme("DirtMediumType14", "DirtMediumType13", "RocksType2", _PINES, _BUSHES, _BROWN_ROCKS)
 
 
 class LightingPreset(enum.Enum):
-    """Pre-configured lighting setups."""
-    DESERT_AFTERNOON = "desert_afternoon"
-    FOREST_MORNING = "forest_morning"
-    URBAN_NIGHT = "urban_night"
-    SNOW_OVERCAST = "snow_overcast"
-    DEFAULT = "default"
+    """Lighting of the map. Each preset selects one of the four times of day."""
+
+    DEFAULT = TimeOfDay.AFTERNOON
+    DESERT_AFTERNOON = TimeOfDay.AFTERNOON
+    FOREST_MORNING = TimeOfDay.MORNING
+    SNOW_OVERCAST = TimeOfDay.AFTERNOON
+    EVENING = TimeOfDay.EVENING
+    URBAN_NIGHT = TimeOfDay.NIGHT
 
 
-# Player colors (ARGB)
-PLAYER_COLORS = [
-    0xFF0000FF,  # Blue
-    0xFFFF0000,  # Red
-    0xFF00FF00,  # Green
-    0xFFFFFF00,  # Yellow
-    0xFF00FFFF,  # Cyan
-    0xFFFF00FF,  # Magenta
-    0xFFFF8000,  # Orange
-    0xFF8000FF,  # Purple
-]
-
-
-# Common Zero Hour objects by category
+# Object names by purpose. Every name is used by real maps.
 OBJECTS = {
-    # Civilian buildings
-    "civilian": [
-        "CivBuilding_SmallHouse",
-        "CivBuilding_BigHouse",
-        "CivBuilding_ApartmentComplex",
-        "CivBuilding_Warehouse",
-        "CivBuilding_Church",
-        "CivBuilding_GasStation",
-        "CivBuilding_Hospital",
-    ],
-    # Trees and vegetation
-    "trees": [
-        "GenericTree01",
-        "GenericTree02",
-        "GenericTree03",
-        "TreeDesert01",
-        "TreeDesert02",
-        "TreeTropical01",
-        "TreeSnow01",
-        "Bush01",
-        "Bush02",
-    ],
-    # Props and decoration
-    "props": [
-        "Barrel01",
-        "Crate01",
-        "BarricadeMetal",
-        "BarricadeConcrete",
-        "LampPost01",
-        "Billboard01",
-        "FencePost01",
-        "FenceSection01",
-        "ElectricalTower",
-        "PowerLine01",
-    ],
-    # Neutral structures (garrisonable)
-    "garrisonable": [
-        "TechBuilding_CommandCenter",
-        "TechBuilding_Hospital",
-        "TechBuilding_Prison",
-    ],
-    # Rocks and terrain features
-    "rocks": [
-        "Rock01",
-        "Rock02",
-        "Rock03",
-        "Boulder01",
-        "Boulder02",
-    ],
-    # Supply-related
-    "supply": [
-        "SupplyDock",
-        "SupplyWarehouse",
-    ],
-    # Tech buildings
+    "supply": ["SupplyDock", "SupplyPileSmall"],
     "tech": [
-        "TechOilDerrick",
-        "TechOilRefinery",
-        "TechArtilleryPlatform",
-        "TechHospital",
+        "TechOilDerrick", "TechOilRefinery", "TechArtilleryPlatform",
+        "TechRepairbay", "TechReinforcementPad", "TechHospital",
     ],
+    "civilian": [
+        "CivilianBunker01", "WoodTower", "GuardTower", "QuonsetHut01",
+        "GrassHut03", "Tent", "Shack", "BarnShed", "WatchTower03",
+    ],
+    "trees": list(_LEAF_TREES + _PALMS + _PINES),
+    "snow_trees": list(_SNOW_TREES),
+    "bushes": list(_BUSHES),
+    "rocks": list(_ROCKS),
+    "props": ["Barrel", "55GallonDrum", "Crate", "Tire", "Cart", "Dumpster"],
 }
 
+# The sides of a skirmish map, in the order real maps hold them. The game
+# gives the standard skirmish scripts to the sides with these names.
+SKIRMISH_FACTIONS = [
+    "America", "China", "GLA",
+    "AmericaAirForceGeneral", "AmericaLaserGeneral", "AmericaSuperWeaponGeneral",
+    "ChinaTankGeneral", "ChinaNukeGeneral", "ChinaInfantryGeneral",
+    "GLADemolitionGeneral", "GLAToxinGeneral", "GLAStealthGeneral",
+]
+NEUTRAL_TEAM = "team"
+CIVILIAN_TEAM = "teamPlyrCivilian"
+
+# Names the computer player looks for (Scripts.h).
+PATH_CENTER = "Center"
+PATH_FLANK = "Flank"
+PATH_BACKDOOR = "Backdoor"
+AREA_INNER = "InnerPerimeter"
+AREA_OUTER = "OuterPerimeter"
+AREA_COMBAT = "CombatZone"
+
+_NAME_OK = re.compile(r"[^A-Za-z0-9 _\-\[\]()+.]")
+
+
+def safe_map_name(name: str) -> str:
+    """Make a name the game can use for the map folder and the map file."""
+    cleaned = _NAME_OK.sub("", name.encode("ascii", "ignore").decode("ascii")).strip(" .")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:48].strip() or "Generated Map"
+
 
 @dataclass
-class _PendingHill:
-    center: tuple[float, float]
-    radius: float
-    height: float
-    falloff: float = 1.0  # 1.0 = linear, 2.0 = smooth
+class _Start:
+    number: int
+    x: float
+    y: float
 
 
 @dataclass
-class _PendingCliff:
-    start: tuple[float, float]
-    end: tuple[float, float]
-    height: float
-    width: float
+class _Waypoint:
+    id: int
+    name: str
+    x: float
+    y: float
+    labels: tuple[str, ...] = ()
 
 
 @dataclass
-class _PendingValley:
-    center: tuple[float, float]
-    radius: float
-    depth: float
-    falloff: float = 1.0
+class _PendingObject:
+    name: str
+    x: float
+    y: float
+    angle: float
+    owner: str
+    z: float = 0.0
+    props: dict[str, object] = field(default_factory=dict)
 
 
 class MapBuilder:
-    """Fluent builder for creating Zero Hour maps."""
+    """Fluent builder for Zero Hour skirmish maps."""
 
     def __init__(
         self,
         name: str,
         size: MapSize | tuple[int, int] = MapSize.SMALL_2P,
-        weather: MapWeatherType = MapWeatherType.NORMAL,
+        weather: Weather = Weather.NORMAL,
+        border: int = DEFAULT_BORDER,
     ):
-        self.name = name
-        self.weather = weather
+        self.name = safe_map_name(name)
+        self.weather = Weather(weather)
+        width, height = size.value if isinstance(size, MapSize) else size
+        self.width = int(width)
+        self.height = int(height)
+        self.border = int(border)
+        if self.width < 20 or self.height < 20:
+            raise ValueError("a map needs at least 20 x 20 cells")
+        if self.border < 0:
+            raise ValueError("the border cannot be negative")
+        from cnc_zh_map_maker.data_model import MAX_MAP_AREA, MAX_MAP_DIMENSION
+        total_w = self.width + 2 * self.border
+        total_h = self.height + 2 * self.border
+        if total_w > MAX_MAP_DIMENSION or total_h > MAX_MAP_DIMENSION or total_w * total_h > MAX_MAP_AREA:
+            raise ValueError(f"{total_w} x {total_h} cells is more than the game allows")
+        self._total_w = total_w
+        self._total_h = total_h
 
-        if isinstance(size, MapSize):
-            self._width, self._height = size.value
-        else:
-            self._width, self._height = size
-
-        self._base_elevation: int = 400  # Default flat elevation (~15.6 world units)
-        self._base_terrain = TerrainPreset.DESERT.value
-        self._additional_terrains: list[str] = []
-        self._hills: list[_PendingHill] = []
-        self._valleys: list[_PendingValley] = []
-        self._cliffs: list[_PendingCliff] = []
-        self._objects: list[MapObject] = []
-        self._waypoints: list[Waypoint] = []
-        self._waypoint_paths: list[WaypointPath] = []
-        self._players: list[Player] = []
-        self._teams: list[Team] = []
-        self._polygon_triggers: list[PolygonTrigger] = []
-        self._lighting_preset = LightingPreset.DEFAULT
+        self._base_height = DEFAULT_BASE_HEIGHT
+        self._theme: Theme = TerrainPreset.GRASS.value
+        self._textures: list[str] = [self._theme.base]
+        self._height_ops: list[tuple] = []
+        self._paint_ops: list[tuple] = []
+        self._objects: list[_PendingObject] = []
+        self._waypoints: list[_Waypoint] = []
+        self._links: list[tuple[int, int]] = []
+        self._starts: dict[int, _Start] = {}
+        self._triggers: list[PolygonTrigger] = []
+        self._time_of_day = TimeOfDay.AFTERNOON
         self._custom_lighting: GlobalLighting | None = None
-        self._next_waypoint_id = 0
-        self._next_object_uid = 1
+        self._next_waypoint_id = 1
+        self._next_trigger_id = 1
+        self._next_unique = 1
 
-    # ── Terrain ────────────────────────────────────────────────────────
+        # Automatic helpers. Switch them off for a map that sets all by hand.
+        self.auto_ai = True
+        self.auto_flatten_bases = True
+        self.auto_blend = True
+        self.base_radius = 18.0   # cells kept flat and free around a start
 
-    def set_base_elevation(self, world_height: float) -> MapBuilder:
-        """Set the base flat elevation in world units."""
-        self._base_elevation = int(world_height / HeightMapData.ELEVATION_SCALE)
+    # ── Terrain textures ───────────────────────────────────────────────
+
+    def set_terrain(self, terrain_name: str | TerrainPreset) -> "MapBuilder":
+        """Set the ground texture. A preset also sets the cliff texture and the plants."""
+        if isinstance(terrain_name, TerrainPreset):
+            self._theme = terrain_name.value
+            base = self._theme.base
+        else:
+            base = terrain_name
+            self._theme = Theme(
+                base, self._theme.patch, self._theme.cliff,
+                self._theme.trees, self._theme.bushes, self._theme.rocks,
+            )
+        texture_shape(base)  # fail now on an unknown name
+        self._textures[0] = base
         return self
 
-    def set_terrain(self, terrain: str | TerrainPreset) -> MapBuilder:
-        """Set the base terrain texture."""
-        self._base_terrain = terrain.value if isinstance(terrain, TerrainPreset) else terrain
+    @property
+    def theme(self) -> Theme:
+        return self._theme
+
+    def _texture_id(self, name: str | TerrainPreset) -> int:
+        if isinstance(name, TerrainPreset):
+            name = name.value.base
+        texture_shape(name)
+        if name not in self._textures:
+            if len(self._textures) >= MAX_TEXTURES:
+                raise ValueError(f"a map can use at most {MAX_TEXTURES} textures here")
+            self._textures.append(name)
+        return self._textures.index(name)
+
+    def add_terrain(self, terrain_name: str | TerrainPreset) -> "MapBuilder":
+        """Make a texture known to the map. Paint it with the paint methods."""
+        self._texture_id(terrain_name)
         return self
 
-    def add_terrain(self, terrain: str | TerrainPreset) -> MapBuilder:
-        """Add an additional terrain texture for blending."""
-        name = terrain.value if isinstance(terrain, TerrainPreset) else terrain
-        if name not in self._additional_terrains:
-            self._additional_terrains.append(name)
+    def paint_circle(self, texture: str, center: tuple[float, float], radius: float) -> "MapBuilder":
+        """Paint a round patch of a texture."""
+        self._paint_ops.append(("circle", self._texture_id(texture), float(center[0]), float(center[1]), float(radius)))
         return self
 
-    # ── Topology ───────────────────────────────────────────────────────
+    def paint_rect(self, texture: str, area: tuple[float, float, float, float]) -> "MapBuilder":
+        """Paint a rectangle (x1, y1, x2, y2) with a texture."""
+        x1, y1, x2, y2 = area
+        self._paint_ops.append(("rect", self._texture_id(texture), min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+        return self
+
+    def paint_patches(
+        self,
+        texture: str | None = None,
+        coverage: float = 0.3,
+        scale: float = 18.0,
+        seed: int | None = 0,
+    ) -> "MapBuilder":
+        """Paint irregular patches over the whole map.
+
+        ``coverage`` is the share of the map the patches take (0..1) and
+        ``scale`` is the size of a patch in cells.
+        """
+        name = texture or self._theme.patch
+        coverage = min(max(coverage, 0.0), 1.0)
+        self._paint_ops.append(("patches", self._texture_id(name), coverage, max(2.0, float(scale)), seed))
+        return self
+
+    def paint_cliffs(self, texture: str | None = None, min_slope: float = 6.0) -> "MapBuilder":
+        """Paint steep ground with a rock texture.
+
+        ``min_slope`` is the height difference inside one cell, in world
+        units. Ground units cannot pass a cell above 9.8.
+        """
+        name = texture or self._theme.cliff
+        self._paint_ops.append(("cliffs", self._texture_id(name), float(min_slope)))
+        return self
+
+    # ── Heights ────────────────────────────────────────────────────────
+
+    def set_base_elevation(self, world_height: float) -> "MapBuilder":
+        """Set the height of flat ground, in world units (0 to 159)."""
+        self._base_height = min(max(float(world_height), 0.0), MAX_HEIGHT)
+        return self
 
     def add_hill(
         self,
@@ -245,16 +343,9 @@ class MapBuilder:
         radius: float,
         height: float,
         falloff: float = 2.0,
-    ) -> MapBuilder:
-        """Add a hill to the terrain.
-
-        Args:
-            center: (x, y) position in grid coordinates
-            radius: Radius of the hill in grid cells
-            height: Height in world units (added to base elevation)
-            falloff: Smoothness (1.0=linear cone, 2.0=smooth, 3.0=very smooth)
-        """
-        self._hills.append(_PendingHill(center, radius, height, falloff))
+    ) -> "MapBuilder":
+        """Add a hill. ``falloff`` 1 is a cone, 2 and more is rounder."""
+        self._height_ops.append(("hill", float(center[0]), float(center[1]), float(radius), float(height), float(falloff)))
         return self
 
     def add_valley(
@@ -263,9 +354,49 @@ class MapBuilder:
         radius: float,
         depth: float,
         falloff: float = 2.0,
-    ) -> MapBuilder:
-        """Add a valley/depression to the terrain."""
-        self._valleys.append(_PendingValley(center, radius, depth, falloff))
+    ) -> "MapBuilder":
+        """Add a round dip."""
+        self._height_ops.append(("hill", float(center[0]), float(center[1]), float(radius), -float(depth), float(falloff)))
+        return self
+
+    def add_plateau(
+        self,
+        center: tuple[float, float],
+        radius: float,
+        height: float,
+        edge_width: float = 6.0,
+        cliff: bool = False,
+    ) -> "MapBuilder":
+        """Add a hill with a flat top.
+
+        The side is ``edge_width`` cells wide. With ``cliff`` the side is a
+        wall that no unit can cross: add a ramp after it as the way up.
+        Without it, a side that climbs more than about 9 world units per cell
+        is a cliff too.
+        """
+        self._height_ops.append((
+            "plateau", float(center[0]), float(center[1]), float(radius), float(height),
+            max(0.5, float(edge_width)), bool(cliff),
+        ))
+        return self
+
+    def add_ridge(
+        self,
+        start: tuple[float, float],
+        end: tuple[float, float],
+        height: float,
+        width: float = 6.0,
+        cliff: bool = False,
+    ) -> "MapBuilder":
+        """Add a ridge along a line. ``width`` is the half width in cells.
+
+        With ``cliff`` the ridge is a wall with steep sides that no unit can
+        cross. Add a ramp across it to make a gap.
+        """
+        self._height_ops.append((
+            "ridge", float(start[0]), float(start[1]), float(end[0]), float(end[1]),
+            float(height), max(0.5, float(width)), bool(cliff),
+        ))
         return self
 
     def add_cliff(
@@ -274,52 +405,103 @@ class MapBuilder:
         end: tuple[float, float],
         height: float,
         width: float = 5.0,
-    ) -> MapBuilder:
-        """Add a cliff/ridge along a line."""
-        self._cliffs.append(_PendingCliff(start, end, height, width))
-        return self
+    ) -> "MapBuilder":
+        """Add a wall of rock along a line that no unit can cross."""
+        return self.add_ridge(start, end, height, width, cliff=True)
 
-    def add_plateau(
+    def add_ramp(
         self,
-        center: tuple[float, float],
-        radius: float,
-        height: float,
-        edge_width: float = 10.0,
-    ) -> MapBuilder:
-        """Add a flat-topped plateau."""
-        # Implemented as a very steep hill with flat top
-        self._hills.append(_PendingHill(center, radius, height, 0.3))
+        start: tuple[float, float],
+        end: tuple[float, float],
+        width: float = 5.0,
+        max_slope: float | None = None,
+    ) -> "MapBuilder":
+        """Cut an even slope from ``start`` to ``end``, ``width`` cells to each side.
+
+        Use it to make a way up a plateau or through a ridge. It also opens
+        a wall made with ``cliff=True``, so add it after the wall.
+
+        A ramp between two heights that are far apart is a cliff if it is
+        short. With ``max_slope`` (world units for each cell) the ramp is never
+        steeper: it digs into the ground at ``start``, or fills it, as much as
+        that needs. The ground at ``end`` keeps its height.
+        """
+        self._height_ops.append((
+            "ramp", float(start[0]), float(start[1]), float(end[0]), float(end[1]),
+            max(1.0, float(width)), None if max_slope is None else max(0.0, float(max_slope)),
+        ))
         return self
 
-    # ── Objects ─────────────────────────────────────────────────────────
+    def add_noise(self, amplitude: float = 2.0, scale: float = 24.0, seed: int | None = 0) -> "MapBuilder":
+        """Add soft random height changes of at most ``amplitude`` world units."""
+        self._height_ops.append(("noise", float(amplitude), max(4.0, float(scale)), seed))
+        return self
+
+    def flatten(self, center: tuple[float, float], radius: float, blend: float = 8.0) -> "MapBuilder":
+        """Make the ground flat around a point, with a soft edge."""
+        self._height_ops.append(("flatten", float(center[0]), float(center[1]), float(radius), max(0.0, float(blend))))
+        return self
+
+    # ── Objects ────────────────────────────────────────────────────────
 
     def add_object(
         self,
         type_name: str,
         position: tuple[float, float],
         angle: float = 0.0,
-        owner: str = "",
-        z: float | None = None,
-    ) -> MapBuilder:
-        """Place an object on the map.
+        owner: str | None = None,
+        z: float = 0.0,
+    ) -> "MapBuilder":
+        """Place an object.
 
         Args:
-            type_name: Object type (e.g. "CivBuilding_SmallHouse")
-            position: (x, y) in world coordinates
-            angle: Rotation in degrees (converted to radians internally)
-            owner: Player name or "" for neutral/civilian
-            z: Z coordinate, or None to auto-calculate from heightmap
+            type_name: name of the object in the game, for example "SupplyDock"
+            position: (x, y) in cells
+            angle: rotation in degrees
+            owner: name of the owning team; default is the civilian team
+            z: height above the ground in world units
         """
-        obj = MapObject(
-            position=Vec3(position[0], position[1], z or 0.0),
-            angle=math.radians(angle),
-            type_name=type_name,
-            owner=owner,
+        self._objects.append(
+            _PendingObject(
+                name=type_name,
+                x=float(position[0]),
+                y=float(position[1]),
+                angle=math.radians(angle),
+                owner=CIVILIAN_TEAM if owner is None else owner,
+                z=float(z),
+            )
         )
-        obj.properties["uniqueID"] = self._next_object_uid
-        self._next_object_uid += 1
-        self._objects.append(obj)
         return self
+
+    def add_supply_dock(self, player_number: int, position: tuple[float, float], angle: float = 0.0) -> "MapBuilder":
+        """Add a supply dock. ``player_number`` only documents who it is for."""
+        return self.add_object("SupplyDock", position, angle=angle)
+
+    def add_supply_pile(self, position: tuple[float, float], angle: float = 0.0) -> "MapBuilder":
+        """Add a small supply pile."""
+        return self.add_object("SupplyPileSmall", position, angle=angle)
+
+    def add_tech_building(self, type_name: str, position: tuple[float, float], angle: float = 0.0) -> "MapBuilder":
+        """Add a building that players can capture, for example "TechOilDerrick"."""
+        return self.add_object(type_name, position, angle=angle)
+
+    def _scatter(
+        self,
+        area: tuple[float, float, float, float],
+        count: int,
+        names: list[str] | tuple[str, ...],
+        seed: int | None,
+        angles: tuple[float, ...] | None = None,
+    ) -> None:
+        rng = random.Random(seed)
+        x1, y1, x2, y2 = area
+        x1, x2 = sorted((max(0.0, x1), min(float(self.width), x2)))
+        y1, y2 = sorted((max(0.0, y1), min(float(self.height), y2)))
+        for _ in range(max(0, int(count))):
+            x = rng.uniform(x1, x2)
+            y = rng.uniform(y1, y2)
+            angle = rng.choice(angles) if angles else rng.uniform(0.0, 360.0)
+            self.add_object(rng.choice(list(names)), (x, y), angle=angle)
 
     def add_trees(
         self,
@@ -327,26 +509,19 @@ class MapBuilder:
         count: int = 20,
         tree_types: list[str] | None = None,
         seed: int | None = None,
-    ) -> MapBuilder:
-        """Scatter trees randomly in an area.
+    ) -> "MapBuilder":
+        """Scatter trees in the rectangle (x1, y1, x2, y2). Base areas stay free."""
+        self._scatter(area, count, tree_types or self._theme.trees, seed)
+        return self
 
-        Args:
-            area: (x1, y1, x2, y2) bounding rectangle
-            count: Number of trees
-            tree_types: List of tree type names, or None for defaults
-            seed: Random seed for reproducibility
-        """
-        rng = random.Random(seed)
-        types = tree_types or OBJECTS["trees"]
-        x1, y1, x2, y2 = area
-
-        for _ in range(count):
-            x = rng.uniform(x1, x2)
-            y = rng.uniform(y1, y2)
-            angle = rng.uniform(0, 360)
-            tree_type = rng.choice(types)
-            self.add_object(tree_type, (x, y), angle=angle)
-
+    def add_bushes(
+        self,
+        area: tuple[float, float, float, float],
+        count: int = 20,
+        seed: int | None = None,
+    ) -> "MapBuilder":
+        """Scatter bushes in a rectangle."""
+        self._scatter(area, count, self._theme.bushes, seed)
         return self
 
     def add_rocks(
@@ -354,17 +529,9 @@ class MapBuilder:
         area: tuple[float, float, float, float],
         count: int = 10,
         seed: int | None = None,
-    ) -> MapBuilder:
-        """Scatter rocks randomly in an area."""
-        rng = random.Random(seed)
-        types = OBJECTS["rocks"]
-        x1, y1, x2, y2 = area
-
-        for _ in range(count):
-            x = rng.uniform(x1, x2)
-            y = rng.uniform(y1, y2)
-            self.add_object(rng.choice(types), (x, y), angle=rng.uniform(0, 360))
-
+    ) -> "MapBuilder":
+        """Scatter rocks in a rectangle."""
+        self._scatter(area, count, self._theme.rocks, seed)
         return self
 
     def add_civilian_buildings(
@@ -372,65 +539,31 @@ class MapBuilder:
         area: tuple[float, float, float, float],
         count: int = 5,
         seed: int | None = None,
-    ) -> MapBuilder:
-        """Place civilian buildings in an area."""
-        rng = random.Random(seed)
-        types = OBJECTS["civilian"]
-        x1, y1, x2, y2 = area
-
-        for _ in range(count):
-            x = rng.uniform(x1, x2)
-            y = rng.uniform(y1, y2)
-            angle = rng.choice([0, 90, 180, 270])
-            self.add_object(rng.choice(types), (x, y), angle=angle)
-
+    ) -> "MapBuilder":
+        """Place civilian buildings in a rectangle."""
+        self._scatter(area, count, OBJECTS["civilian"], seed, angles=(0.0, 90.0, 180.0, 270.0))
         return self
 
-    # ── Players & Spawns ───────────────────────────────────────────────
+    # ── Players ────────────────────────────────────────────────────────
 
     def add_player_start(
         self,
         player_number: int,
         position: tuple[float, float],
-        faction: str | Faction = "",
-    ) -> MapBuilder:
-        """Add a player starting position.
+        faction: object = None,
+    ) -> "MapBuilder":
+        """Add the start position of a player (1 to 8).
 
-        Args:
-            player_number: 1-8
-            position: (x, y) in world coordinates
-            faction: Default faction or "" for any
+        The players of a skirmish choose their army in the game, so
+        ``faction`` has no effect. It is kept for old callers.
         """
-        wp_name = f"Player_{player_number}_Start"
-        wp = Waypoint(
-            name=wp_name,
-            position=Vec3(position[0], position[1], 0.0),
-            id=self._next_waypoint_id,
-        )
-        self._next_waypoint_id += 1
-        self._waypoints.append(wp)
-
-        # Create the player definition
-        faction_str = faction.value if isinstance(faction, Faction) else faction
-        color = PLAYER_COLORS[(player_number - 1) % len(PLAYER_COLORS)]
-
-        player = Player(
-            name=f"Human_Player" if player_number == 1 else f"Computer_Player_{player_number - 1}",
-            display_name=f"Player {player_number}",
-            is_human=(player_number == 1),
-            faction=faction_str,
-            color=color,
-            is_skirmish=True,
-        )
-        self._players.append(player)
-
-        # Add basic team
-        team = Team(
-            name=f"team{player.name}",
-            owner=player.name,
-        )
-        self._teams.append(team)
-
+        if not 1 <= player_number <= MAX_SLOTS:
+            raise ValueError(f"player number must be 1 to {MAX_SLOTS}")
+        if player_number in self._starts:
+            raise ValueError(f"player {player_number} has a start position already")
+        x, y = self._clamp(position, margin=6.0)
+        self._starts[player_number] = _Start(player_number, x, y)
+        self._add_waypoint(f"Player_{player_number}_Start", x, y)
         return self
 
     def add_skirmish_players(
@@ -438,514 +571,727 @@ class MapBuilder:
         num_players: int,
         positions: list[tuple[float, float]],
         with_ai_waypoints: bool = True,
-    ) -> MapBuilder:
-        """Add multiple skirmish player starts at once.
-
-        Automatically sets up the Neutral player, all player slots,
-        and optionally AI-required waypoints (combat zone, perimeters, attack paths).
-        """
+    ) -> "MapBuilder":
+        """Add the start positions of ``num_players`` players."""
         if len(positions) < num_players:
-            raise ValueError(f"Need {num_players} positions, got {len(positions)}")
-
+            raise ValueError(f"need {num_players} positions, got {len(positions)}")
         for i in range(num_players):
             self.add_player_start(i + 1, positions[i])
-
-        if with_ai_waypoints:
-            self._add_ai_waypoints(num_players, positions)
-
+        self.auto_ai = with_ai_waypoints
         return self
 
-    def _add_ai_waypoints(
-        self,
-        num_players: int,
-        positions: list[tuple[float, float]],
-    ) -> None:
-        """Add AI-required waypoints for skirmish maps.
+    @property
+    def start_positions(self) -> dict[int, tuple[float, float]]:
+        return {n: (s.x, s.y) for n, s in sorted(self._starts.items())}
 
-        Creates: CombatZone, SkirmishWorld polygon triggers,
-        InnerPerimeter/OuterPerimeter per player, and attack path waypoints.
-        """
-        cx, cy = self._width / 2, self._height / 2
+    # ── Waypoints and areas ────────────────────────────────────────────
 
-        # SkirmishWorld polygon trigger (entire map)
-        margin = 5
-        self._polygon_triggers.append(PolygonTrigger(
-            name="SkirmishWorld",
-            id=len(self._polygon_triggers) + 1,
-            points=[
-                (margin, margin),
-                (self._width - margin, margin),
-                (self._width - margin, self._height - margin),
-                (margin, self._height - margin),
-            ],
-        ))
-
-        # CombatZone (playable area minus borders)
-        border = self._width // 10
-        self._polygon_triggers.append(PolygonTrigger(
-            name="CombatZone",
-            id=len(self._polygon_triggers) + 1,
-            points=[
-                (border, border),
-                (self._width - border, border),
-                (self._width - border, self._height - border),
-                (border, self._height - border),
-            ],
-        ))
-
-        # Per-player perimeters and attack paths
-        base_radius = self._width // 8
-        for i, pos in enumerate(positions[:num_players]):
-            player_num = i + 1
-            px, py = pos
-
-            # Inner perimeter (base building zone)
-            self._polygon_triggers.append(PolygonTrigger(
-                name=f"InnerPerimeter{player_num}",
-                id=len(self._polygon_triggers) + 1,
-                points=[
-                    (px - base_radius, py - base_radius),
-                    (px + base_radius, py - base_radius),
-                    (px + base_radius, py + base_radius),
-                    (px - base_radius, py + base_radius),
-                ],
-            ))
-
-            # Outer perimeter (enemy detection zone)
-            outer = base_radius * 2
-            self._polygon_triggers.append(PolygonTrigger(
-                name=f"OuterPerimeter{player_num}",
-                id=len(self._polygon_triggers) + 1,
-                points=[
-                    (px - outer, py - outer),
-                    (px + outer, py - outer),
-                    (px + outer, py + outer),
-                    (px - outer, py + outer),
-                ],
-            ))
-
-            # Attack path waypoints toward center
-            self.add_waypoint(f"Center{player_num}", (cx, cy))
-            # Flank: 90 degrees offset from center direction
-            dx, dy = cx - px, cy - py
-            self.add_waypoint(f"Flank{player_num}", (cx + dy * 0.3, cy - dx * 0.3))
-            self.add_waypoint(f"BackDoor{player_num}", (cx - dy * 0.3, cy + dx * 0.3))
-
-    # ── Supply ─────────────────────────────────────────────────────────
-
-    def add_supply_dock(
-        self,
-        player_number: int,
-        position: tuple[float, float],
-        supplies: int = 40000,
-    ) -> MapBuilder:
-        """Add a supply dock near a player start."""
-        self.add_object(
-            "SupplyDock",
-            position,
-            owner="",  # Neutral
-        )
-        return self
-
-    def add_tech_building(
-        self,
-        type_name: str,
-        position: tuple[float, float],
-        angle: float = 0.0,
-    ) -> MapBuilder:
-        """Add a tech building (oil derrick, hospital, etc.)."""
-        self.add_object(type_name, position, angle=angle)
-        return self
-
-    # ── Waypoints ──────────────────────────────────────────────────────
-
-    def add_waypoint(
-        self,
-        name: str,
-        position: tuple[float, float],
-    ) -> int:
-        """Add a named waypoint. Returns the waypoint ID."""
-        wp = Waypoint(
-            name=name,
-            position=Vec3(position[0], position[1], 0.0),
-            id=self._next_waypoint_id,
-        )
+    def _add_waypoint(self, name: str, x: float, y: float, labels: tuple[str, ...] = ()) -> int:
+        waypoint = _Waypoint(self._next_waypoint_id, name, x, y, labels)
         self._next_waypoint_id += 1
-        self._waypoints.append(wp)
-        return wp.id
+        self._waypoints.append(waypoint)
+        return waypoint.id
+
+    def add_waypoint(self, name: str, position: tuple[float, float], path_label: str = "") -> int:
+        """Add a named waypoint. Returns its id."""
+        x, y = self._clamp(position)
+        return self._add_waypoint(name, x, y, (path_label,) if path_label else ())
+
+    def add_waypoint_path(self, label: str, points: list[tuple[float, float]]) -> list[int]:
+        """Add a path: waypoints with a path label, linked in the given order."""
+        ids = []
+        for point in points:
+            x, y = self._clamp(point, margin=2.0)
+            ids.append(self._add_waypoint(f"{label} {len(ids) + 1}", x, y, (label,)))
+        for first, second in zip(ids, ids[1:]):
+            self._links.append((first, second))
+        return ids
+
+    def add_area(self, name: str, points: list[tuple[float, float]]) -> "MapBuilder":
+        """Add a named area (polygon trigger). Points are in cells."""
+        if len(points) < 3:
+            raise ValueError("an area needs at least 3 points")
+        trigger = PolygonTrigger(
+            name=name,
+            id=self._next_trigger_id,
+            points=[(int(round(x * MAP_XY_FACTOR)), int(round(y * MAP_XY_FACTOR)), 0) for x, y in points],
+        )
+        self._next_trigger_id += 1
+        self._triggers.append(trigger)
+        return self
 
     # ── Lighting ───────────────────────────────────────────────────────
 
-    def set_lighting(self, preset: LightingPreset) -> MapBuilder:
-        """Set lighting from a preset."""
-        self._lighting_preset = preset
+    def set_lighting(self, preset: LightingPreset | TimeOfDay) -> "MapBuilder":
+        """Choose the time of day."""
+        self._time_of_day = TimeOfDay(preset.value if isinstance(preset, LightingPreset) else preset)
         return self
 
-    def set_custom_lighting(self, lighting: GlobalLighting) -> MapBuilder:
-        """Set fully custom lighting."""
+    def set_custom_lighting(self, lighting: GlobalLighting) -> "MapBuilder":
         self._custom_lighting = lighting
         return self
 
     # ── Build ──────────────────────────────────────────────────────────
 
-    def build(self) -> MapFile:
-        """Build the final MapFile from all configured settings."""
-        mf = MapFile()
-
-        # WorldInfo
-        mf.world_info = WorldInfo(
-            map_name=self.name,
-            weather=self.weather,
-            compression=MapCompressionType.NONE,
+    def build(self, validate: bool = True) -> MapFile:
+        """Build the map. Raises MapValidationError if the result is not valid."""
+        # The helpers for the computer player add waypoints and areas. Keep
+        # them out of the builder, so that build() can run again.
+        saved = (
+            list(self._waypoints), list(self._links), list(self._triggers),
+            self._next_waypoint_id, self._next_trigger_id, self._next_unique,
         )
+        try:
+            map_file = self._build()
+        finally:
+            (
+                self._waypoints, self._links, self._triggers,
+                self._next_waypoint_id, self._next_trigger_id, self._next_unique,
+            ) = saved
+        if validate:
+            from cnc_zh_map_maker.validate import MapValidationError, validate_map
+            errors = [issue for issue in validate_map(map_file) if issue.is_error]
+            if errors:
+                raise MapValidationError(errors)
+        return map_file
 
-        # HeightMap
-        mf.height_map = self._build_heightmap()
-
-        # BlendTileData
-        mf.blend_tile_data = self._build_blend_tiles()
-
-        # Objects
-        mf.objects = self._objects
-
-        # Resolve Z coordinates from heightmap
-        for obj in mf.objects:
-            if obj.position.z == 0.0:
-                gx = int(obj.position.x)
-                gy = int(obj.position.y)
-                gx = max(0, min(gx, mf.height_map.width - 1))
-                gy = max(0, min(gy, mf.height_map.height - 1))
-                obj.position.z = mf.height_map.get_elevation(gx, gy)
-
-        # Waypoints
-        mf.waypoints = WaypointsList(
-            waypoints=self._waypoints,
-            paths=self._waypoint_paths,
-        )
-
-        # Resolve waypoint Z from heightmap
-        for wp in mf.waypoints.waypoints:
-            if wp.position.z == 0.0:
-                gx = int(wp.position.x)
-                gy = int(wp.position.y)
-                gx = max(0, min(gx, mf.height_map.width - 1))
-                gy = max(0, min(gy, mf.height_map.height - 1))
-                wp.position.z = mf.height_map.get_elevation(gx, gy)
-
-        # Players
-        # Always add Neutral player first
-        neutral = Player(
-            name="",
-            display_name="Neutral",
-            is_human=False,
-            faction="FactionCivilian",
-            color=0xFF808080,
-        )
-        mf.sides = SidesList(
-            players=[neutral] + self._players,
-            teams=self._teams,
-        )
-
-        # Lighting
-        mf.lighting = self._build_lighting()
-
-        # Polygon triggers
-        mf.polygon_triggers = self._polygon_triggers
-
-        # Scripts (empty for skirmish maps)
-        mf.scripts = PlayerScriptsList()
-
-        return mf
+    def _build(self) -> MapFile:
+        map_file = MapFile()
+        heights = self._build_heights()
+        map_file.height_map = self._quantize(heights)
+        map_file.blend_tiles = self._build_blend_tiles(map_file.height_map, self._build_blocked())
+        map_file.world_info = PropertyDict().set_int("weather", int(self.weather))
+        map_file.sides = standard_sides()
+        map_file.lighting = self._custom_lighting or standard_lighting(self._time_of_day)
+        if self.auto_ai and len(self._starts) >= 2:
+            self._add_ai_helpers(map_file.height_map, map_file.blend_tiles)
+        map_file.objects = self._build_objects(map_file.height_map, map_file.blend_tiles)
+        map_file.polygon_triggers = list(self._triggers)
+        map_file.waypoint_links = list(self._links)
+        return map_file
 
     def build_and_save(
         self,
         output_dir: str | Path | None = None,
         compress: bool = False,
     ) -> Path:
-        """Build and save to the standard map folder structure.
+        """Build the map and write ``<output_dir>/<name>/<name>.map``.
 
-        Creates: <output_dir>/<name>/<name>.map
+        The game only lists a map that sits in a folder with the same name.
+        A preview image ``<name>.tga`` goes next to the map.
         """
-        mf = self.build()
+        map_file = self.build()
+        return save_map(map_file, self.name, output_dir, compress=compress)
 
-        if output_dir is None:
-            output_dir = Path(".")
+    # ── Internal: coordinates ──────────────────────────────────────────
 
-        map_dir = Path(output_dir) / self.name
-        map_dir.mkdir(parents=True, exist_ok=True)
+    def _clamp(self, position: tuple[float, float], margin: float = 1.0) -> tuple[float, float]:
+        x = min(max(float(position[0]), margin), self.width - margin)
+        y = min(max(float(position[1]), margin), self.height - margin)
+        return x, y
 
-        map_path = map_dir / f"{self.name}.map"
-        mf.save(map_path, compress=compress)
+    # ── Internal: heights ──────────────────────────────────────────────
 
-        # Also generate the TGA preview (placeholder - solid color)
-        self._generate_preview_tga(map_dir / f"{self.name}.tga")
+    def _build_heights(self) -> array:
+        w, h, b = self._total_w, self._total_h, self.border
+        heights = array("f", [self._base_height]) * (w * h)
 
-        return map_path
-
-    # ── Internal builders ──────────────────────────────────────────────
-
-    def _build_heightmap(self) -> HeightMapData:
-        hm = HeightMapData(
-            width=self._width,
-            height=self._height,
-            border_width=2,
-        )
-
-        # Borders (playable area rectangle)
-        hm.borders = [
-            HeightMapBorder(x=0, y=0),
-            HeightMapBorder(x=self._width - 1, y=0),
-            HeightMapBorder(x=self._width - 1, y=self._height - 1),
-            HeightMapBorder(x=0, y=self._height - 1),
-        ]
-
-        # Initialize flat terrain
-        hm.elevations = [
-            [self._base_elevation] * self._width
-            for _ in range(self._height)
-        ]
-
-        # Apply hills
-        for hill in self._hills:
-            self._apply_hill(hm, hill)
-
-        # Apply valleys
-        for valley in self._valleys:
-            self._apply_valley(hm, valley)
-
-        # Apply cliffs
-        for cliff in self._cliffs:
-            self._apply_cliff(hm, cliff)
-
-        return hm
-
-    def _apply_hill(self, hm: HeightMapData, hill: _PendingHill) -> None:
-        cx, cy = hill.center
-        r = hill.radius
-        h = int(hill.height / HeightMapData.ELEVATION_SCALE)
-
-        x_min = max(0, int(cx - r))
-        x_max = min(hm.width, int(cx + r) + 1)
-        y_min = max(0, int(cy - r))
-        y_max = min(hm.height, int(cy + r) + 1)
-
-        for y in range(y_min, y_max):
-            for x in range(x_min, x_max):
-                dist = math.sqrt((x - cx) ** 2 + (y - cy) ** 2)
-                if dist < r:
-                    t = 1.0 - (dist / r)
-                    factor = t ** hill.falloff if hill.falloff != 1.0 else t
-                    hm.elevations[y][x] = min(65535, hm.elevations[y][x] + int(h * factor))
-
-    def _apply_valley(self, hm: HeightMapData, valley: _PendingValley) -> None:
-        cx, cy = valley.center
-        r = valley.radius
-        d = int(valley.depth / HeightMapData.ELEVATION_SCALE)
-
-        x_min = max(0, int(cx - r))
-        x_max = min(hm.width, int(cx + r) + 1)
-        y_min = max(0, int(cy - r))
-        y_max = min(hm.height, int(cy + r) + 1)
-
-        for y in range(y_min, y_max):
-            for x in range(x_min, x_max):
-                dist = math.sqrt((x - cx) ** 2 + (y - cy) ** 2)
-                if dist < r:
-                    t = 1.0 - (dist / r)
-                    factor = t ** valley.falloff if valley.falloff != 1.0 else t
-                    hm.elevations[y][x] = max(0, hm.elevations[y][x] - int(d * factor))
-
-    def _apply_cliff(self, hm: HeightMapData, cliff: _PendingCliff) -> None:
-        sx, sy = cliff.start
-        ex, ey = cliff.end
-        h = int(cliff.height / HeightMapData.ELEVATION_SCALE)
-        w = cliff.width
-
-        dx = ex - sx
-        dy = ey - sy
-        length = math.sqrt(dx * dx + dy * dy)
-        if length < 0.001:
-            return
-
-        nx = -dy / length  # Normal direction
-        ny = dx / length
-
-        for y in range(hm.height):
-            for x in range(hm.width):
-                # Project point onto cliff line
-                px = x - sx
-                py = y - sy
-                along = (px * dx + py * dy) / length
-                if along < -w or along > length + w:
-                    continue
-
-                perp = px * nx + py * ny  # Distance from line
-
-                if abs(perp) < w:
-                    # On the "high" side of the cliff
-                    if perp > 0:
-                        factor = 1.0 - (perp / w)
-                        hm.elevations[y][x] = min(65535, hm.elevations[y][x] + int(h * factor))
-
-    def _build_blend_tiles(self) -> BlendTileData:
-        bt = BlendTileData()
-        tile_w = self._width - 1
-        tile_h = self._height - 1
-        bt.num_tiles = tile_w * tile_h
-
-        # Add base terrain texture
-        base_tex = BlendTileTexture(
-            cell_start=0,
-            cell_count=64,  # 4x4 macro cells, each 4x4 = 16 sub-cells
-            cell_size=4,
-            name=self._base_terrain,
-        )
-        bt.textures = [base_tex]
-
-        # Add additional terrains
-        cell_start = 64
-        for terrain_name in self._additional_terrains:
-            tex = BlendTileTexture(
-                cell_start=cell_start,
-                cell_count=64,
-                cell_size=4,
-                name=terrain_name,
+        def box(cx: float, cy: float, r: float) -> tuple[int, int, int, int]:
+            return (
+                max(0, int(math.floor(cx - r)) + b),
+                min(w - 1, int(math.ceil(cx + r)) + b),
+                max(0, int(math.floor(cy - r)) + b),
+                min(h - 1, int(math.ceil(cy + r)) + b),
             )
-            bt.textures.append(tex)
-            cell_start += 64
 
-        # Initialize tile arrays - all base texture
-        bt.tiles = [[0] * tile_w for _ in range(tile_h)]
-        bt.blends = [[0] * tile_w for _ in range(tile_h)]
-        bt.three_way_blends = [[0] * tile_w for _ in range(tile_h)]
-        bt.cliff_textures = [[0] * tile_w for _ in range(tile_h)]
-        bt.impassable = [[False] * tile_w for _ in range(tile_h)]
-        bt.impassable_to_players = [[False] * tile_w for _ in range(tile_h)]
-        bt.impassable_to_air = [[False] * tile_w for _ in range(tile_h)]
-        bt.buildable = [[True] * tile_w for _ in range(tile_h)]
-        bt.extra_passable = [[False] * tile_w for _ in range(tile_h)]
+        for op in self._height_ops:
+            kind = op[0]
+            if kind == "hill":
+                _, cx, cy, radius, height, falloff = op
+                if radius <= 0:
+                    continue
+                x0, x1, y0, y1 = box(cx, cy, radius)
+                for gy in range(y0, y1 + 1):
+                    dy = gy - b - cy
+                    for gx in range(x0, x1 + 1):
+                        dx = gx - b - cx
+                        dist = math.sqrt(dx * dx + dy * dy)
+                        if dist < radius:
+                            heights[gy * w + gx] += height * (1.0 - dist / radius) ** falloff
+            elif kind == "plateau":
+                _, cx, cy, radius, height, edge, _cliff = op
+                if radius <= 0:
+                    continue
+                x0, x1, y0, y1 = box(cx, cy, radius)
+                for gy in range(y0, y1 + 1):
+                    dy = gy - b - cy
+                    for gx in range(x0, x1 + 1):
+                        dx = gx - b - cx
+                        dist = math.sqrt(dx * dx + dy * dy)
+                        if dist < radius:
+                            heights[gy * w + gx] += height * _smoothstep((radius - dist) / edge)
+            elif kind == "ridge":
+                _, sx, sy, ex, ey, height, width, cliff = op
+                # A wall has a flat top and steep sides. A ridge is round.
+                side = _wall_side(width, height) if cliff else width
+                x0 = max(0, int(math.floor(min(sx, ex) - width)) + b)
+                x1 = min(w - 1, int(math.ceil(max(sx, ex) + width)) + b)
+                y0 = max(0, int(math.floor(min(sy, ey) - width)) + b)
+                y1 = min(h - 1, int(math.ceil(max(sy, ey) + width)) + b)
+                for gy in range(y0, y1 + 1):
+                    for gx in range(x0, x1 + 1):
+                        dist, _t = _segment_distance(gx - b, gy - b, sx, sy, ex, ey)
+                        if dist < width:
+                            heights[gy * w + gx] += height * _smoothstep((width - dist) / side)
+            elif kind == "ramp":
+                _, sx, sy, ex, ey, width, max_slope = op
+                # The file holds no height out of this range.
+                start_h = min(max(heights[self._index(sx, sy)], 0.0), MAX_HEIGHT)
+                end_h = min(max(heights[self._index(ex, ey)], 0.0), MAX_HEIGHT)
+                if max_slope is not None:
+                    limit = max_slope * math.hypot(ex - sx, ey - sy)
+                    start_h = min(max(start_h, end_h - limit), end_h + limit)
+                reach = width * 1.6
+                x0 = max(0, int(math.floor(min(sx, ex) - reach)) + b)
+                x1 = min(w - 1, int(math.ceil(max(sx, ex) + reach)) + b)
+                y0 = max(0, int(math.floor(min(sy, ey) - reach)) + b)
+                y1 = min(h - 1, int(math.ceil(max(sy, ey) + reach)) + b)
+                for gy in range(y0, y1 + 1):
+                    for gx in range(x0, x1 + 1):
+                        dist, t = _segment_distance(gx - b, gy - b, sx, sy, ex, ey)
+                        if dist < reach:
+                            target = start_h + (end_h - start_h) * t
+                            weight = 1.0 if dist <= width else _smoothstep((reach - dist) / (reach - width))
+                            i = gy * w + gx
+                            heights[i] += (target - heights[i]) * weight
+            elif kind == "noise":
+                _, amplitude, scale, seed = op
+                noise = _ValueNoise(seed)
+                for gy in range(h):
+                    ny = gy / scale
+                    row = gy * w
+                    for gx in range(w):
+                        heights[row + gx] += amplitude * noise.at(gx / scale, ny)
+            elif kind == "flatten":
+                _, cx, cy, radius, blend = op
+                self._flatten(heights, cx, cy, radius, blend)
 
+        if self.auto_flatten_bases:
+            for start in self._starts.values():
+                self._flatten(heights, start.x, start.y, self.base_radius, self.base_radius * 0.6)
+        return heights
+
+    def _build_blocked(self) -> bytearray:
+        """Cells that no unit can cross, whatever their slope: 1 for each.
+
+        WorldBuilder has a tool that paints cells impassable, and real maps
+        use it a lot. The walls made with ``cliff=True`` are painted here in
+        the same way. A ramp or a flat place made later opens them again.
+        """
+        w, h, b = self._total_w, self._total_h, self.border
+        blocked = bytearray(w * h)
+
+        def cells(x_lo: float, x_hi: float, y_lo: float, y_hi: float):
+            x0, x1 = max(0, int(math.floor(x_lo)) + b), min(w - 2, int(math.ceil(x_hi)) + b)
+            y0, y1 = max(0, int(math.floor(y_lo)) + b), min(h - 2, int(math.ceil(y_hi)) + b)
+            for gy in range(y0, y1 + 1):
+                for gx in range(x0, x1 + 1):
+                    # The middle of the cell, in cells of the playable area.
+                    yield gy * w + gx, gx - b + 0.5, gy - b + 0.5
+
+        def paint_circle(cx: float, cy: float, inner: float, outer: float, value: int) -> None:
+            for i, x, y in cells(cx - outer, cx + outer, cy - outer, cy + outer):
+                if inner <= math.hypot(x - cx, y - cy) <= outer:
+                    blocked[i] = value
+
+        def paint_line(sx: float, sy: float, ex: float, ey: float, reach: float, value: int) -> None:
+            for i, x, y in cells(min(sx, ex) - reach, max(sx, ex) + reach, min(sy, ey) - reach, max(sy, ey) + reach):
+                if _segment_distance(x, y, sx, sy, ex, ey)[0] <= reach:
+                    blocked[i] = value
+
+        for op in self._height_ops:
+            kind = op[0]
+            if kind == "plateau" and op[6]:
+                _, cx, cy, radius, _height, edge, _ = op
+                paint_circle(cx, cy, max(0.0, radius - edge - 0.5), radius + 0.5, 1)
+            elif kind == "ridge" and op[7]:
+                _, sx, sy, ex, ey, height, width, _ = op
+                paint_line(sx, sy, ex, ey, width, 1)
+            elif kind == "ramp":
+                _, sx, sy, ex, ey, width, _max_slope = op
+                paint_line(sx, sy, ex, ey, width, 0)
+            elif kind == "flatten":
+                _, cx, cy, radius, _blend = op
+                paint_circle(cx, cy, 0.0, radius, 0)
+        if self.auto_flatten_bases:
+            for start in self._starts.values():
+                paint_circle(start.x, start.y, 0.0, self.base_radius, 0)
+        return blocked
+
+    def _index(self, x: float, y: float) -> int:
+        gx = min(max(int(round(x)) + self.border, 0), self._total_w - 1)
+        gy = min(max(int(round(y)) + self.border, 0), self._total_h - 1)
+        return gy * self._total_w + gx
+
+    def _flatten(self, heights: array, cx: float, cy: float, radius: float, blend: float) -> None:
+        w, h, b = self._total_w, self._total_h, self.border
+        # The base takes the mean height of the ground it stands on.
+        samples = []
+        probe = max(2, int(radius / 2))
+        for dy in range(-probe, probe + 1, 2):
+            for dx in range(-probe, probe + 1, 2):
+                samples.append(heights[self._index(cx + dx, cy + dy)])
+        target = sum(samples) / len(samples)
+        target = round(target / MAP_HEIGHT_SCALE) * MAP_HEIGHT_SCALE
+        reach = radius + blend
+        x0 = max(0, int(math.floor(cx - reach)) + b)
+        x1 = min(w - 1, int(math.ceil(cx + reach)) + b)
+        y0 = max(0, int(math.floor(cy - reach)) + b)
+        y1 = min(h - 1, int(math.ceil(cy + reach)) + b)
+        for gy in range(y0, y1 + 1):
+            dy = gy - b - cy
+            for gx in range(x0, x1 + 1):
+                dx = gx - b - cx
+                dist = math.sqrt(dx * dx + dy * dy)
+                if dist >= reach:
+                    continue
+                weight = 1.0 if dist <= radius or blend <= 0 else _smoothstep((reach - dist) / blend)
+                i = gy * w + gx
+                heights[i] += (target - heights[i]) * weight
+
+    def _quantize(self, heights: array) -> HeightMap:
+        data = bytearray(len(heights))
+        scale = 1.0 / MAP_HEIGHT_SCALE
+        for i, value in enumerate(heights):
+            step = int(value * scale + 0.5)
+            data[i] = 0 if step < 0 else 255 if step > 255 else step
+        return HeightMap(
+            width=self._total_w,
+            height=self._total_h,
+            border_size=self.border,
+            boundaries=[(self.width, self.height)],
+            data=data,
+        )
+
+    # ── Internal: textures ─────────────────────────────────────────────
+
+    def _build_blend_tiles(self, hm: HeightMap, blocked: bytearray | None = None) -> BlendTileData:
+        w, h, b = hm.width, hm.height, self.border
+        blocked = blocked or bytearray(w * h)
+        grid = bytearray(w * h)  # texture class of each cell, 0 is the base
+
+        for op in self._paint_ops:
+            kind, tex_id = op[0], op[1]
+            if kind == "circle":
+                _, _, cx, cy, radius = op
+                x0 = max(0, int(math.floor(cx - radius)) + b)
+                x1 = min(w - 1, int(math.ceil(cx + radius)) + b)
+                y0 = max(0, int(math.floor(cy - radius)) + b)
+                y1 = min(h - 1, int(math.ceil(cy + radius)) + b)
+                r2 = radius * radius
+                for gy in range(y0, y1 + 1):
+                    dy = gy - b + 0.5 - cy
+                    for gx in range(x0, x1 + 1):
+                        dx = gx - b + 0.5 - cx
+                        if dx * dx + dy * dy <= r2:
+                            grid[gy * w + gx] = tex_id
+            elif kind == "rect":
+                _, _, x1f, y1f, x2f, y2f = op
+                x0 = max(0, int(round(x1f)) + b)
+                x1 = min(w, int(round(x2f)) + b)
+                y0 = max(0, int(round(y1f)) + b)
+                y1 = min(h, int(round(y2f)) + b)
+                if x1 > x0:
+                    for gy in range(y0, y1):
+                        grid[gy * w + x0:gy * w + x1] = bytes([tex_id]) * (x1 - x0)
+            elif kind == "patches":
+                _, _, coverage, scale, seed = op
+                noise = _ValueNoise(seed)
+                # The noise is spread about evenly over -1..1, so this limit
+                # gives about the wanted share of the map.
+                limit = 1.0 - 2.0 * coverage
+                for gy in range(h):
+                    ny = gy / scale
+                    row = gy * w
+                    for gx in range(w):
+                        if noise.at(gx / scale, ny) > limit:
+                            grid[row + gx] = tex_id
+            elif kind == "cliffs":
+                _, _, min_slope = op
+                limit = min_slope / MAP_HEIGHT_SCALE
+                data = hm.data
+                for gy in range(h - 1):
+                    row = gy * w
+                    for gx in range(w - 1):
+                        i = row + gx
+                        a, c, d, e = data[i], data[i + 1], data[i + w], data[i + w + 1]
+                        # A wall shows the cliff texture, so that players see it.
+                        if blocked[i] or max(a, c, d, e) - min(a, c, d, e) > limit:
+                            grid[i] = tex_id
+
+        classes: list[TextureClass] = []
+        first_tile = 0
+        for name in self._textures:
+            num_tiles, tile_width = texture_shape(name)
+            classes.append(TextureClass(first_tile=first_tile, num_tiles=num_tiles, width=tile_width, name=name))
+            first_tile += num_tiles
+        if first_tile > NUM_SOURCE_TILES:
+            raise ValueError(
+                f"the textures need {first_tile} tiles, the game allows {NUM_SOURCE_TILES}"
+            )
+
+        if len(classes) > 1 and self.auto_blend:
+            terrain.smooth_classes(grid, w, h)
+
+        bt = BlendTileData()
+        tiles = array("h", bytes(2 * w * h))
+        if len(classes) == 1:
+            tex = classes[0]
+            for gy in range(h):
+                row = gy * w
+                for gx in range(w):
+                    tiles[row + gx] = terrain.tile_index(tex, gx, gy)
+        else:
+            for gy in range(h):
+                row = gy * w
+                for gx in range(w):
+                    tiles[row + gx] = terrain.tile_index(classes[grid[row + gx]], gx, gy)
+        bt.tile_ndxes = tiles
+        if len(classes) > 1 and self.auto_blend:
+            bt.blend_tile_ndxes, bt.blended_tiles = terrain.build_blends(grid, w, h, classes)
+        else:
+            bt.blend_tile_ndxes = array("h", bytes(2 * w * h))
+        bt.extra_blend_tile_ndxes = array("h", bytes(2 * w * h))
+        bt.cliff_info_ndxes = array("h", bytes(2 * w * h))
+        state = bytearray(terrain.compute_cliff_state(hm, bt.version))
+        row_bytes = BlendTileData.cliff_row_bytes(w, bt.version)
+        for gy in range(h - 1):
+            row = gy * w
+            if any(blocked[row:row + w]):
+                for gx in range(w - 1):
+                    if blocked[row + gx]:
+                        state[gy * row_bytes + (gx >> 3)] |= 1 << (gx & 7)
+        bt.cell_cliff_state = state
+        bt.num_bitmap_tiles = first_tile
+        bt.texture_classes = classes
         return bt
 
-    def _build_lighting(self) -> GlobalLighting:
-        if self._custom_lighting:
-            return self._custom_lighting
+    # ── Internal: computer player helpers ──────────────────────────────
 
-        presets = {
-            LightingPreset.DEFAULT: _default_lighting,
-            LightingPreset.DESERT_AFTERNOON: _desert_afternoon_lighting,
-            LightingPreset.FOREST_MORNING: _forest_morning_lighting,
-            LightingPreset.URBAN_NIGHT: _urban_night_lighting,
-            LightingPreset.SNOW_OVERCAST: _snow_overcast_lighting,
-        }
+    def _passable(self, hm: HeightMap, bt: BlendTileData, x: float, y: float) -> bool:
+        gx = int(math.floor(x)) + self.border
+        gy = int(math.floor(y)) + self.border
+        if not (0 <= gx < hm.width - 1 and 0 <= gy < hm.height - 1):
+            return False
+        return not terrain.get_cliff_bit(bt, hm.width, gx, gy)
 
-        builder = presets.get(self._lighting_preset, _default_lighting)
-        return builder()
+    def _snap_to_passable(self, hm: HeightMap, bt: BlendTileData, x: float, y: float) -> tuple[float, float]:
+        """Move a point to the nearest cell that units can stand on."""
+        x, y = self._clamp((x, y), margin=3.0)
+        if self._passable(hm, bt, x, y):
+            return x, y
+        for radius in range(1, 30):
+            best = None
+            for i in range(8 * radius):
+                angle = 2.0 * math.pi * i / (8 * radius)
+                px, py = self._clamp((x + radius * math.cos(angle), y + radius * math.sin(angle)), margin=3.0)
+                if self._passable(hm, bt, px, py):
+                    best = (px, py)
+                    break
+            if best:
+                return best
+        return x, y
 
-    def _generate_preview_tga(self, path: Path) -> None:
-        """Generate a simple TGA preview image for the map."""
-        # Simple uncompressed 128x128 TGA
-        w, h = 128, 128
-        header = bytearray(18)
-        header[2] = 2  # Uncompressed true color
-        header[12] = w & 0xFF
-        header[13] = (w >> 8) & 0xFF
-        header[14] = h & 0xFF
-        header[15] = (h >> 8) & 0xFF
-        header[16] = 24  # 24-bit color
-        header[17] = 0x20  # Top-left origin
+    def _add_ai_helpers(self, hm: HeightMap, bt: BlendTileData) -> None:
+        """Add what the skirmish computer player needs for each start.
 
-        # Generate a simple heightmap preview
-        pixels = bytearray()
-        for y in range(h):
-            for x in range(w):
-                # Map preview coordinates to heightmap
-                hx = int(x * self._width / w)
-                hy = int(y * self._height / h)
-                hx = min(hx, self._width - 1)
-                hy = min(hy, self._height - 1)
+        The computer player attacks player N along the paths "CenterN",
+        "FlankN" and "BackdoorN": each path leads into the base of player N.
+        It guards the areas "InnerPerimeterN" and "OuterPerimeterN".
+        """
+        starts = [self._starts[n] for n in sorted(self._starts)]
+        existing_labels = {label.lower() for wp in self._waypoints for label in wp.labels}
+        existing_areas = {trigger.name for trigger in self._triggers}
 
-                elevation = self._base_elevation
-                # Apply terrain features for preview
-                green = min(255, max(0, int(elevation * 255 / 1024)))
-                pixels.extend([green // 2, green, green // 3])  # BGR
+        for start in starts:
+            others = [s for s in starts if s is not start]
+            ox = sum(s.x for s in others) / len(others)
+            oy = sum(s.y for s in others) / len(others)
+            dx, dy = start.x - ox, start.y - oy
+            length = math.hypot(dx, dy)
+            if length < 1.0:
+                # The other starts lie around this one: come from the map centre.
+                ox, oy = self.width / 2.0, self.height / 2.0
+                dx, dy = start.x - ox, start.y - oy
+                length = math.hypot(dx, dy)
+            if length < 1.0:
+                # The start is the map centre: the attack comes from the north.
+                dx, dy = 0.0, -1.0
+                length = min(self.width, self.height) / 2.0
+            ux, uy = dx / length, dy / length          # towards this base
+            px, py = -uy, ux                           # to the left of the attacker
+            nearest = min(math.hypot(start.x - s.x, start.y - s.y) for s in others)
 
-        path.write_bytes(bytes(header) + bytes(pixels))
+            # A path starts outside the base of the attacker and ends at the
+            # edge of this base: in front of it, or at one of its sides. Real
+            # maps end a path about 400 world units from the start position.
+            front = min(self.base_radius + 22.0, length * 0.3)
+            beside = min(self.base_radius + 18.0, length * 0.3)
+            away = min(self.base_radius + 12.0, length * 0.3)
+            swing = min(length * 0.45, min(self.width, self.height) * 0.4)
+            edge = min(12.0, min(self.width, self.height) * 0.08)
+            routes = {
+                PATH_CENTER: (0.0, (start.x - ux * front, start.y - uy * front)),
+                PATH_FLANK: (1.0, self._clamp((start.x + px * beside, start.y + py * beside), edge)),
+                PATH_BACKDOOR: (-1.0, self._clamp((start.x - px * beside, start.y - py * beside), edge)),
+            }
+            steps = max(3, int(length / 25.0) + 1)
+            for label, (side, (end_x, end_y)) in routes.items():
+                name = f"{label}{start.number}"
+                if name.lower() in existing_labels:
+                    continue
+                begin_x = ox + ux * away + px * side * 6.0
+                begin_y = oy + uy * away + py * side * 6.0
+                # The control point of the curve pulls the path to one side.
+                ctrl_x = (begin_x + end_x) / 2.0 + px * side * swing
+                ctrl_y = (begin_y + end_y) / 2.0 + py * side * swing
+                ids = []
+                for i in range(steps + 1):
+                    t = i / steps
+                    a, b2, c = (1 - t) * (1 - t), 2 * (1 - t) * t, t * t
+                    x = a * begin_x + b2 * ctrl_x + c * end_x
+                    y = a * begin_y + b2 * ctrl_y + c * end_y
+                    x, y = self._snap_to_passable(hm, bt, x, y)
+                    ids.append(self._add_waypoint(f"{name} {i + 1}", x, y, (name,)))
+                self._links.extend(zip(ids, ids[1:]))
+
+            # Real maps: the inner area is about 50 cells from the start to its
+            # side, the outer area about 65. Small maps get smaller areas.
+            inner = min(max(nearest * 0.30, self.base_radius + 4.0), 48.0)
+            outer = min(max(nearest * 0.46, inner + 8.0), 66.0)
+            for label, radius in ((AREA_INNER, inner), (AREA_OUTER, outer)):
+                name = f"{label}{start.number}"
+                if name in existing_areas:
+                    continue
+                x0, x1 = max(0.0, start.x - radius), min(float(self.width), start.x + radius)
+                y0, y1 = max(0.0, start.y - radius), min(float(self.height), start.y + radius)
+                self.add_area(name, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+
+        if AREA_COMBAT not in existing_areas:
+            self.add_area(
+                AREA_COMBAT,
+                [(0, 0), (self.width, 0), (self.width, self.height), (0, self.height)],
+            )
+
+    # ── Internal: objects ──────────────────────────────────────────────
+
+    def _build_objects(self, hm: HeightMap, bt: BlendTileData) -> list[MapObject]:
+        objects: list[MapObject] = []
+        starts = list(self._starts.values())
+        keep_free = self.base_radius * 0.8
+        scenery = set(self._theme.trees) | set(self._theme.bushes) | set(self._theme.rocks)
+        scenery |= set(OBJECTS["trees"]) | set(OBJECTS["snow_trees"]) | set(OBJECTS["bushes"]) | set(OBJECTS["rocks"])
+
+        for pending in self._objects:
+            x, y = pending.x, pending.y
+            if pending.name in scenery:
+                # Trees and rocks must not block a base or stand on a cliff.
+                if any(math.hypot(x - s.x, y - s.y) < keep_free for s in starts):
+                    continue
+                if not self._passable(hm, bt, x, y):
+                    continue
+            props = _object_props(pending.owner, f"{pending.name} {self._next_unique}")
+            self._next_unique += 1
+            objects.append(
+                MapObject(
+                    x=x * MAP_XY_FACTOR,
+                    y=y * MAP_XY_FACTOR,
+                    z=pending.z,
+                    angle=pending.angle,
+                    flags=0,
+                    name=pending.name,
+                    props=props,
+                )
+            )
+
+        for waypoint in self._waypoints:
+            props = _object_props(NEUTRAL_TEAM, waypoint.name)
+            props.set_int("waypointID", waypoint.id)
+            props.set_ascii("waypointName", waypoint.name)
+            if waypoint.labels:
+                labels = (list(waypoint.labels) + ["", "", ""])[:3]
+                props.set_ascii("waypointPathLabel1", labels[0])
+                props.set_ascii("waypointPathLabel2", labels[1])
+                props.set_ascii("waypointPathLabel3", labels[2])
+            objects.append(
+                MapObject(
+                    x=waypoint.x * MAP_XY_FACTOR,
+                    y=waypoint.y * MAP_XY_FACTOR,
+                    z=0.0,
+                    angle=0.0,
+                    flags=0,
+                    name=WAYPOINT_OBJECT_NAME,
+                    props=props,
+                )
+            )
+        return objects
 
 
-# ── Lighting presets ───────────────────────────────────────────────────────
+# ── Shared pieces of a standard map ────────────────────────────────────────
 
-def _default_lighting() -> GlobalLighting:
-    gl = GlobalLighting(time=TimeOfDay.AFTERNOON)
-    for tod in TimeOfDay:
-        gl.configurations[tod] = LightingConfiguration(
-            ambient=ColorRGB(0.3, 0.3, 0.35),
-            sun_color=ColorRGB(0.9, 0.85, 0.75),
-            accent1_color=ColorRGB(0.2, 0.2, 0.3),
-            accent2_color=ColorRGB(0.15, 0.15, 0.2),
-            sun_direction=Vec3(0.5, 0.5, -0.7),
-        )
-    return gl
+def _object_props(owner_team: str, unique_id: str) -> PropertyDict:
+    """Properties WorldBuilder gives every object, in its order."""
+    props = PropertyDict()
+    props.set_int("objectInitialHealth", 100)
+    props.set_bool("objectEnabled", True)
+    props.set_bool("objectIndestructible", False)
+    props.set_bool("objectUnsellable", False)
+    props.set_bool("objectPowered", True)
+    props.set_bool("objectRecruitableAI", True)
+    props.set_bool("objectTargetable", False)
+    props.set_ascii("originalOwner", owner_team)
+    props.set_ascii("uniqueID", unique_id)
+    props.set_ascii("objectLayer", "")
+    return props
 
 
-def _desert_afternoon_lighting() -> GlobalLighting:
-    gl = GlobalLighting(time=TimeOfDay.AFTERNOON)
-    gl.configurations[TimeOfDay.AFTERNOON] = LightingConfiguration(
-        ambient=ColorRGB(0.4, 0.35, 0.25),
-        sun_color=ColorRGB(1.0, 0.9, 0.7),
-        accent1_color=ColorRGB(0.3, 0.25, 0.15),
-        accent2_color=ColorRGB(0.2, 0.15, 0.1),
-        sun_direction=Vec3(0.6, 0.4, -0.7),
+def standard_sides() -> SidesList:
+    """The players, teams and (empty) script lists of a skirmish map.
+
+    With no scripts in the map, the game loads its own skirmish scripts and
+    gives them to the sides named "Skirmish<Army>".
+    """
+    sides = SidesList()
+
+    def add(name: str, display: str, faction: str) -> None:
+        props = PropertyDict()
+        props.set_ascii("playerName", name)
+        props.set_bool("playerIsHuman", False)
+        props.set_unicode("playerDisplayName", display)
+        props.set_ascii("playerFaction", faction)
+        props.set_ascii("playerAllies", "")
+        props.set_ascii("playerEnemies", "")
+        sides.sides.append(Side(props=props))
+        team = PropertyDict()
+        team.set_ascii("teamName", "team" + name)
+        team.set_ascii("teamOwner", name)
+        team.set_bool("teamIsSingleton", True)
+        sides.teams.append(Team(props=team))
+        sides.script_lists.append(ScriptList())
+
+    add("", "Neutral", "")
+    add("PlyrCivilian", "PlyrCivilian", "FactionCivilian")
+    for army in SKIRMISH_FACTIONS:
+        add("Skirmish" + army, "Skirmish" + army, "Faction" + army)
+    return sides
+
+
+def _light(ambient=(0.0, 0.0, 0.0), diffuse=(0.0, 0.0, 0.0), pos=(0.0, 0.0, -1.0)) -> Light:
+    return Light(ambient=ambient, diffuse=diffuse, light_pos=pos)
+
+
+def standard_lighting(time_of_day: TimeOfDay = TimeOfDay.AFTERNOON) -> GlobalLighting:
+    """Lighting with the values most real maps hold for each time of day."""
+    morning_pos = (-0.96, 0.05, -0.29)
+    morning = TimeOfDayLighting(
+        terrain=[_light((0.501961, 0.392157, 0.301961), (0.901961, 0.705882, 0.6), morning_pos), _light(), _light()],
+        objects=[_light((0.501961, 0.4, 0.301961), (0.901961, 0.701961, 0.6), morning_pos), _light(), _light()],
     )
-    # Copy to other times with variations
-    for tod in [TimeOfDay.MORNING, TimeOfDay.EVENING, TimeOfDay.NIGHT]:
-        gl.configurations[tod] = LightingConfiguration(
-            ambient=ColorRGB(0.3, 0.25, 0.2),
-            sun_color=ColorRGB(0.8, 0.7, 0.5),
-            accent1_color=ColorRGB(0.2, 0.15, 0.1),
-            accent2_color=ColorRGB(0.15, 0.1, 0.08),
-            sun_direction=Vec3(0.5, 0.5, -0.7),
-        )
-    return gl
-
-
-def _forest_morning_lighting() -> GlobalLighting:
-    gl = GlobalLighting(time=TimeOfDay.MORNING)
-    gl.configurations[TimeOfDay.MORNING] = LightingConfiguration(
-        ambient=ColorRGB(0.25, 0.35, 0.25),
-        sun_color=ColorRGB(0.9, 0.95, 0.8),
-        accent1_color=ColorRGB(0.15, 0.25, 0.15),
-        accent2_color=ColorRGB(0.1, 0.15, 0.1),
-        sun_direction=Vec3(0.3, 0.6, -0.7),
+    sun = ((0.219608, 0.203922, 0.172549), (1.0, 1.0, 1.0), (-0.81, 0.38, -0.45))
+    fill_pos = (0.79, 0.62, 0.0)
+    back = _light(diffuse=(0.117647, 0.117647, 0.078431), pos=(0.81, -0.48, -0.34))
+    afternoon = TimeOfDayLighting(
+        terrain=[_light(*sun), _light(diffuse=(0.235294, 0.235294, 0.470588), pos=fill_pos), back],
+        objects=[_light(*sun), _light(diffuse=(0.235294, 0.235294, 0.313725), pos=fill_pos), back],
     )
-    for tod in [TimeOfDay.AFTERNOON, TimeOfDay.EVENING, TimeOfDay.NIGHT]:
-        gl.configurations[tod] = gl.configurations[TimeOfDay.MORNING]
-    return gl
-
-
-def _urban_night_lighting() -> GlobalLighting:
-    gl = GlobalLighting(time=TimeOfDay.NIGHT)
-    gl.configurations[TimeOfDay.NIGHT] = LightingConfiguration(
-        ambient=ColorRGB(0.1, 0.1, 0.15),
-        sun_color=ColorRGB(0.3, 0.3, 0.4),
-        accent1_color=ColorRGB(0.05, 0.05, 0.1),
-        accent2_color=ColorRGB(0.03, 0.03, 0.05),
-        sun_direction=Vec3(0.0, 0.0, -1.0),
+    dusk = ((0.25098, 0.231373, 0.2), (0.6, 0.501961, 0.4), (-1.0, 0.0, -0.2))
+    evening = TimeOfDayLighting(
+        terrain=[_light(*dusk), _light(), _light()],
+        objects=[_light(*dusk), _light(), _light()],
     )
-    for tod in [TimeOfDay.MORNING, TimeOfDay.AFTERNOON, TimeOfDay.EVENING]:
-        gl.configurations[tod] = gl.configurations[TimeOfDay.NIGHT]
-    return gl
-
-
-def _snow_overcast_lighting() -> GlobalLighting:
-    gl = GlobalLighting(time=TimeOfDay.AFTERNOON)
-    gl.configurations[TimeOfDay.AFTERNOON] = LightingConfiguration(
-        ambient=ColorRGB(0.45, 0.45, 0.5),
-        sun_color=ColorRGB(0.6, 0.6, 0.7),
-        accent1_color=ColorRGB(0.3, 0.3, 0.35),
-        accent2_color=ColorRGB(0.2, 0.2, 0.25),
-        sun_direction=Vec3(0.3, 0.3, -0.9),
+    dark = ((0.1, 0.1, 0.15), (0.2, 0.2, 0.3), (-1.0, 1.0, -2.0))
+    night = TimeOfDayLighting(
+        terrain=[_light(*dark), _light(), _light()],
+        objects=[_light(*dark), _light(), _light()],
     )
-    for tod in [TimeOfDay.MORNING, TimeOfDay.EVENING, TimeOfDay.NIGHT]:
-        gl.configurations[tod] = gl.configurations[TimeOfDay.AFTERNOON]
-    return gl
+    return GlobalLighting(
+        time_of_day=int(time_of_day),
+        times=[morning, afternoon, evening, night],
+        shadow_color=0x7FA0A0A0,
+    )
+
+
+def save_map(
+    map_file: MapFile,
+    name: str,
+    output_dir: str | Path | None = None,
+    compress: bool = False,
+) -> Path:
+    """Write ``<output_dir>/<name>/<name>.map`` and the preview image."""
+    from cnc_zh_map_maker.preview import write_preview_tga
+
+    name = safe_map_name(name)
+    map_dir = Path(output_dir or ".") / name
+    map_dir.mkdir(parents=True, exist_ok=True)
+    map_path = map_dir / f"{name}.map"
+    map_file.save(map_path, compress=compress)
+    write_preview_tga(map_file, map_dir / f"{name}.tga")
+    return map_path
+
+
+# ── Small math helpers ─────────────────────────────────────────────────────
+
+def _smoothstep(t: float) -> float:
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _wall_side(width: float, height: float) -> float:
+    """Width of the steep side of a wall, in cells."""
+    return max(1.5, min(width * 0.5, abs(height) / 9.0))
+
+
+def _segment_distance(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> tuple[float, float]:
+    """Distance from a point to a segment, and the position along it (0..1)."""
+    dx, dy = bx - ax, by - ay
+    length2 = dx * dx + dy * dy
+    if length2 <= 1e-9:
+        return math.hypot(px - ax, py - ay), 0.0
+    t = ((px - ax) * dx + (py - ay) * dy) / length2
+    t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+    return math.hypot(px - (ax + dx * t), py - (ay + dy * t)), t
+
+
+class _ValueNoise:
+    """Smooth 2D noise in -1..1 from a lattice of random values."""
+
+    def __init__(self, seed: int | None):
+        self._rng_seed = random.Random(seed).getrandbits(32)
+        self._cache: dict[tuple[int, int], float] = {}
+
+    def _lattice(self, ix: int, iy: int) -> float:
+        key = (ix, iy)
+        value = self._cache.get(key)
+        if value is None:
+            n = (ix * 374761393 + iy * 668265263 + self._rng_seed * 2246822519) & 0xFFFFFFFF
+            n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
+            n ^= n >> 16
+            value = n / 0x7FFFFFFF - 1.0
+            self._cache[key] = value
+        return value
+
+    def at(self, x: float, y: float) -> float:
+        ix, iy = math.floor(x), math.floor(y)
+        fx, fy = x - ix, y - iy
+        sx = fx * fx * (3.0 - 2.0 * fx)
+        sy = fy * fy * (3.0 - 2.0 * fy)
+        a = self._lattice(ix, iy)
+        b = self._lattice(ix + 1, iy)
+        c = self._lattice(ix, iy + 1)
+        d = self._lattice(ix + 1, iy + 1)
+        top = a + (b - a) * sx
+        bottom = c + (d - c) * sx
+        return top + (bottom - top) * sy

@@ -1,289 +1,237 @@
-# C&C Generals Zero Hour .map File Format
+# The .map file format of C&C Generals Zero Hour
 
-## Overview
+This document describes what `src/cnc_zh_map_maker` reads and writes. Every statement comes from two sources of truth:
 
-The SAGE engine (used by C&C Generals, Zero Hour, BFME series) stores map data in a binary
-chunk-based format. Files use the `.map` extension and can be either uncompressed or
-RefPack-compressed.
+- The game source that EA released under the GPL, in the community fork [TheSuperHackers/GeneralsGameCode](https://github.com/TheSuperHackers/GeneralsGameCode). Each section names the function that reads the data.
+- 406 real maps from [TheSuperHackers/GeneralsRankedMaps](https://github.com/TheSuperHackers/GeneralsRankedMaps). The reader and the writer give the same bytes back for all of them (`zh-map roundtrip`, `tests/test_corpus.py`).
+
+All numbers are little-endian. `i32` is a signed 32 bit integer, `u16` an unsigned 16 bit integer, `f32` a 32 bit float.
+
+## Units
+
+| Thing | Unit |
+|---|---|
+| Cell | The height map is a grid of height samples. A cell is the square between four samples. |
+| World unit | One cell is 10 world units wide (`MAP_XY_FACTOR`). Objects, waypoints and areas use world units. |
+| Height | One byte for each sample. One step is 0.625 world units (`MAP_HEIGHT_SCALE`). |
+| Border | Cells around the playable area that the player sees but cannot enter. |
+
+World position (0, 0) is the south-west corner of the playable area, not of the height map. The height sample for a world position is at index `x / 10 + border`, `y / 10 + border`. The y axis points north.
 
 ## Compression
 
-Maps may be wrapped in EA's RefPack (QFS) compression:
+A file can be plain or compressed (`CompressionManager`). A compressed file starts with a 4 byte tag and the `i32` size of the plain data.
 
-- **Uncompressed**: Starts with `CkMp` magic (4 bytes: `43 6b 4d 70`)
-- **Compressed**: Starts with `EAR\0` header (4 bytes: `45 41 52 00`) followed by RefPack stream
-- **Raw RefPack**: Starts with `0x10 0xFB` (flags + magic), followed by 3-byte big-endian decompressed size
+| Tag | Method | Support here |
+|---|---|---|
+| `EAR\0` | RefPack | read and write |
+| `ZL1\0` … `ZL9\0` | zlib | read |
+| `NOX\0`, `EAB\0`, `EAH\0` | other methods | not supported |
 
-After decompression, all maps have the same `CkMp` internal structure.
+The 406 real maps use plain data or RefPack only.
 
-## File Structure
+## Container
 
-```
-┌──────────────────────┐
-│ Magic: "CkMp" (4B)   │
-├──────────────────────┤
-│ String Dictionary     │  ← Maps integer indices to ASCII name strings
-├──────────────────────┤
-│ Root Asset Container  │  ← Index 1, wraps all sections
-│ ├─ HeightMapData      │
-│ ├─ BlendTileData      │
-│ ├─ WorldInfo          │
-│ ├─ SidesList          │
-│ ├─ ObjectsList        │
-│ ├─ WaypointsList      │
-│ ├─ GlobalLighting     │
-│ ├─ PolygonTriggers    │
-│ ├─ PlayerScriptsList  │
-│ └─ (other sections)   │
-└──────────────────────┘
-```
-
-## String Dictionary
-
-Immediately after `CkMp`, the string dictionary stores all asset/property names referenced
-throughout the file. Entries are stored in **descending index order**.
-
-### Format
-
-Two variants exist. In OpenSAGE's serialization, entries use u16-prefixed strings with
-a u32 count header. In practice (observed in real map files), entries use a simpler format:
+Port of `DataChunkInput` and `DataChunkOutput` (`Common/System/DataChunk.cpp`).
 
 ```
-Repeated entries (descending index order, no explicit count):
-┌─────────────┬──────────┬───────────────┐
-│ Index (u32) │ Len (u8) │ ASCII Name    │
-│ little-end  │          │ (no null-term) │
-└─────────────┴──────────┴───────────────┘
+"CkMp"                         4 bytes
+count                          i32, number of names
+count × { length u8, name, id u32 }
+chunks…
 ```
 
-- Indices count down from N to 2 (index 1 is the implicit root container)
-- Names are ASCII strings without null terminators
-- Typical dictionaries have 50-100 entries
-- The dictionary ends when the pattern breaks (first asset chunk follows)
+The names are the labels of chunks and the keys of properties. Ids start at 1. The writer lists the newest name first.
 
-### Example
-
-```hex
-52 00 00 00   0d   57 61 79 70 6f 69 6e 74 73 4c 69 73 74
-  index=82    len=13          "WaypointsList"
-
-51 00 00 00   0e   47 6c 6f 62 61 6c 4c 69 67 68 74 69 6e 67
-  index=81    len=14          "GlobalLighting"
-```
-
-## Asset Chunk Format
-
-Each asset section (HeightMapData, ObjectsList, etc.) follows this header format:
+A chunk is:
 
 ```
-┌──────────────────┬──────────────┬──────────────────┬─────────────┐
-│ Asset Index (u32) │ Version (u16) │ Data Size (u32)  │ Payload ... │
-│ → lookup in dict │ format ver    │ bytes of payload │             │
-└──────────────────┴──────────────┴──────────────────┴─────────────┘
+id        u32   id of its name
+version   u16
+size      i32   number of payload bytes
+payload         values, or chunks, or values and then chunks
 ```
 
-- **Asset Index**: References the string dictionary to identify the section type
-- **Version**: Format version (determines which fields are present)
-- **Data Size**: Exact byte count of the payload that follows
-- Assets can be nested (e.g., SidesList contains Player and Team sub-assets)
+The game skips a chunk with a name it does not know.
 
-## Core Sections
+### Values
 
-### HeightMapData (version 5)
+| Type | Layout |
+|---|---|
+| AsciiString | `u16` length, then one byte for each character |
+| UnicodeString | `u16` length in characters, then UTF-16LE |
+| Dict | `u16` number of pairs, then the pairs |
+| Dict pair | `i32` = `(name id << 8) \| type`, then the value |
 
-Terrain elevation grid.
+Dict types: 0 = bool (1 byte), 1 = int (`i32`), 2 = real (`f32`), 3 = AsciiString, 4 = UnicodeString.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Width | u32 | Grid width in cells |
-| Height | u32 | Grid height in cells |
-| BorderWidth | u32 | Border size |
-| NumBorders | u32 | Number of border corners |
-| Borders[] | u32 x,y pairs | Border corner positions |
-| Area | u32 | Width × Height validation |
-| Elevations[y][x] | u16 (v5+) or u8 (v4-) | Elevation values |
+## Chunks
 
-**Elevation scaling**:
-- **Generals/ZH (v < 5)**: u8 values (0-255) × 0.625 = max 159.375 world units
-- **BFME+ (v >= 5)**: u16 values (0-65535) × 0.0390625 = max 2560 world units
-- Water level is approximately elevation value 16 (10.0 world units in ZH)
-- **MapXYFactor = 10**: each heightmap cell = 10 world units horizontally
-- Maximum recommended terrain height: 316 units
-- Slopes > ~89.99° are impassable to ground units
+WorldBuilder for Zero Hour writes these chunks, in this order and with these versions (`WorldHeightMapEdit::saveToFile`, `CWorldBuilderDoc::Serialize`):
 
-### BlendTileData (version 6-14+)
+| Chunk | Version | Holds |
+|---|---|---|
+| `HeightMapData` | 4 | size, border, heights |
+| `BlendTileData` | 8 | textures, blends, cliff flags |
+| `WorldInfo` | 1 | properties of the map |
+| `SidesList` | 3 | players, teams, scripts |
+| `ObjectsList` | 3 | objects and waypoints |
+| `PolygonTriggers` | 4 | areas and water |
+| `GlobalLighting` | 3 | lights for four times of day |
+| `WaypointsList` | 1 | links between waypoints |
 
-Terrain textures and passability. Grid dimensions are `(HeightMap.Width-1) × (HeightMap.Height-1)`.
+### HeightMapData
 
-| Field | Type | Description |
-|-------|------|-------------|
-| NumTiles | u32 | Total tile count |
-| NumTextures | u32 | Number of texture definitions |
-| Textures[] | struct | Texture name + cell info |
-| Tiles[y][x] | u16 | Base texture index per tile |
-| Blends[y][x] | u32 | Blend transition values |
-| ThreeWayBlends[y][x] | u32 | 3-way blend values |
-| CliffTextures[y][x] | u32 | Cliff texture indices |
-| Impassable[y][x] | bit | Ground impassability |
-| ImpassableToPlayers[y][x] | bit | Player-only impassability |
-| ImpassableToAir[y][x] | bit | Air unit impassability |
-| ExtraPassable[y][x] | bit | Override passability |
-| Flammability[y][x] | enum | Fire behavior |
-| Buildable[y][x] | bool | Can place buildings |
+`WorldHeightMap::ParseHeightMapData`
 
-**Texture entry**: `CellStart(u32) + CellCount(u32) + CellSize(u32) + NameLen(u16) + Name`
+```
+width          i32   samples, border included
+height         i32
+border         i32
+boundaries     i32 count, then count × { x i32, y i32 }      (version 4)
+size           i32   = width × height
+data           size bytes, row by row from the south
+```
 
-Common texture names: `AsphaltType1`, `GrassType1`, `SnowType1`, `SandType1`, `RockType1`,
-`CliffType2`, `MudType1`, `AsphaltType2`
+The playable area is `width - 2 × border` by `height - 2 × border`. WorldBuilder writes one boundary with the size of the playable area.
 
-### WorldInfo (version 1)
+### BlendTileData
 
-Map metadata stored as property collection.
+`WorldHeightMap::ParseBlendTileData`
 
-| Property | Type | Description |
-|----------|------|-------------|
-| mapName | ASCII string | Display name |
-| weather | u32 | 1=Normal, 2=Snowy |
-| compression | u32 | 0=None, 1=RefPack |
+```
+size                     i32 = width × height
+tile index               i16 × size
+blend tile index         i16 × size     0 = no blend
+extra blend tile index   i16 × size     0 = no blend
+cliff info index         i16 × size     0 = none
+cliff flags              height × row bytes               (version 7 and 8)
+bitmap tiles             i32
+blended tiles            i32   count, entry 0 included
+cliff infos              i32   count, entry 0 included
+texture classes          i32 count, then count × { first tile i32, tiles i32, width i32, legacy i32, name AsciiString }
+edge tiles               i32
+edge texture classes     i32 count, then count × { first tile i32, tiles i32, width i32, name AsciiString }
+blend tiles              (blended tiles - 1) × blend tile
+cliff infos              (cliff infos - 1) × cliff info
+```
 
-### ObjectsList (version 1)
+A row of cliff flags has `(width + 7) / 8` bytes in version 8 and `(width + 1) / 8` bytes in version 7.
 
-Placed map objects (buildings, trees, props, units).
+Blend tile: `blend index i32`, six flag bytes (`horiz`, `vert`, `right diagonal`, `left diagonal`, `inverted`, `long diagonal`), `custom edge class i32` (-1 = none), then the marker `0x7ADA0000`.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| NumObjects | u32 | Object count |
-| Per object: | | |
-| Position | 3×f32 | X, Y, Z world coordinates |
-| Angle | f32 | Rotation in radians |
-| RoadType | u32 | Road classification flags |
-| TypeName | u16+ASCII | Object type identifier |
-| NumProperties | u16 | Property count |
-| Properties[] | typed | Key-value pairs |
+Cliff info: `tile index i32`, eight `f32` (u and v for four corners), `flip u8`, `mutant u8`.
 
-Common object properties:
-- `originalOwner` (ASCII): Player name or "" for neutral
-- `objectInitialHealth` (f32): Starting health percentage
-- `objectEnabled` (bool): Whether object is active
-- `objectIndestructible` (bool): Cannot be destroyed
-- `objectUnsellable` (bool): Cannot be sold
-- `uniqueID` (u32): Unique object identifier
+**Texture classes.** A class is a terrain texture, for example `SandMediumType9`. The game cuts each texture into tiles of 64 pixels; `width` is the number of tiles along one side and `tiles` is `width × width`. `first tile` is the sum of the tiles of the classes before it. A class with a wrong width or tile count shows the wrong part of the texture, so `catalog.py` holds the shape of each of the 236 textures that real maps use.
+
+**Tile index.** For the cell (x, y) and a class (`WorldHeightMapEdit::getTileNdxForClass`):
+
+```
+source     = first tile + (x / 2) % width + width × ((y / 2) % width)
+tile index = source × 4 + 2 × (y & 1) + (x & 1)
+```
+
+**Cliff flags.** One bit for each cell: byte `y × row bytes + x / 8`, bit `x & 7`. A set bit stops all ground units. The game takes the flags from the file as they are. WorldBuilder sets a flag when the four corners of the cell differ by more than 9.8 world units (`WorldHeightMap::setCellCliffFlagFromHeights`), and its "impassable" brush sets more of them: real maps hold millions of flags on gentle ground. A map with no flags lets units climb any slope.
+
+### WorldInfo
+
+`WorldHeightMap::ParseWorldDictDataChunk`. One Dict. Common keys: `weather` (int, 0 = normal, 1 = snowy), `mapName` (AsciiString), `compression` (int).
+
+A `mapName` that is not empty is a label of the text file `map.str` that sits beside the map (`MapCache::addMap`). A map without that file must leave it out or empty, or the game shows a "missing text" marker as the name. Most real maps hold an empty `mapName`; the game then shows the folder name.
 
 ### SidesList
 
-Player and team definitions.
+`SidesList::ParseSidesDataChunk`
 
-**Player properties:**
-- `playerName` (ASCII): Internal name (e.g., "Human_Player", "Computer_Player_1")
-- `playerDisplayName` (Unicode): Display name
-- `playerIsHuman` (bool): Human or AI
-- `playerFaction` (ASCII): e.g., "FactionAmerica", "FactionChina", "FactionGLA"
-- `playerAllies` (ASCII): Space-separated allied player names
-- `playerEnemies` (ASCII): Space-separated enemy player names
-- `playerColor` (u32): ARGB color value
+```
+players   i32 count, then count × { Dict, build list }
+teams     i32 count, then count × Dict                    (version 2 and up)
+PlayerScriptsList chunk (version 5)
+  one ScriptList chunk (version 1) for each player, in the order of the players
+```
 
-**Available factions:**
-| Faction | String |
-|---------|--------|
-| USA | FactionAmerica |
-| China | FactionChina |
-| GLA | FactionGLA |
-| USA Air Force | FactionAmericaAirForceGeneral |
-| USA Laser | FactionAmericaLaserGeneral |
-| USA Super Weapon | FactionAmericaSuperWeaponGeneral |
-| China Nuke | FactionChinaNukeGeneral |
-| China Tank | FactionChinaTankGeneral |
-| China Infantry | FactionChinaInfantryGeneral |
-| GLA Toxin | FactionGLAToxinGeneral |
-| GLA Stealth | FactionGLAStealthGeneral |
-| GLA Demolition | FactionGLADemolitionGeneral |
+Build list: `i32` count, then for each entry `building name`, `template name` (AsciiStrings), `x`, `y`, `z`, `angle` (`f32`), `initially built u8`, `rebuilds i32`, and in version 3 `script AsciiString`, `health i32`, `whiner u8`, `unsellable u8`, `repairable u8`.
 
-### WaypointsList
+Player keys: `playerName`, `playerIsHuman`, `playerDisplayName` (UnicodeString), `playerFaction`, `playerAllies`, `playerEnemies`. Team keys: `teamName`, `teamOwner`, `teamIsSingleton`.
 
-Named positions for spawns, AI paths, and scripting.
+A ScriptList holds `Script` and `ScriptGroup` chunks. A script holds `OrCondition` chunks (with `Condition` chunks), `ScriptAction` and `ScriptActionFalse` chunks. `map_file.py` reads and writes all of them.
 
-Special waypoint names:
-- `Player_1_Start` through `Player_8_Start`: Spawn positions
-- `SupplyCenter_N`: Supply depot locations
-- Custom names for AI movement paths
+**What a skirmish map needs.** The first player has the empty name (the neutral player). Then come `PlyrCivilian` and one player `Skirmish<Army>` for each of the 12 armies (`SkirmishAmerica`, `SkirmishChinaTankGeneral`, …), each with a team `team<player name>` and a script list. When a skirmish game starts, the game loads its own scripts from `Data\Scripts\SkirmishScripts.scb` and gives them to the sides with these names (`SidesList::prepareForMP_or_Skirmish`). Without these sides the computer player does nothing.
 
-### GlobalLighting (version 7)
+### ObjectsList
 
-Lighting settings for each time of day (Morning, Afternoon, Evening, Night).
+`WorldHeightMap::ParseObjectsDataChunk`. The chunk holds one `Object` chunk (version 3) for each object:
 
-Per time-of-day:
-- Ambient color (3×f32 RGB)
-- Sun color (3×f32 RGB)
-- Accent1 color (3×f32 RGB)
-- Accent2 color (3×f32 RGB)
-- Sun direction (3×f32 XYZ vector)
+```
+x, y, z    f32   world units; z is the height above the ground
+angle      f32   radians
+flags      i32
+name       AsciiString   name of the object in the game data
+props      Dict
+```
 
-Plus shadow color (4×u8 ARGB).
+Keys WorldBuilder writes for every object: `objectInitialHealth`, `objectEnabled`, `objectIndestructible`, `objectUnsellable`, `objectPowered`, `objectRecruitableAI`, `objectTargetable`, `originalOwner` (a team name), `uniqueID` (AsciiString, "name number"), `objectLayer`.
+
+The game skips an object with a name it does not know. `catalog.py` lists the 935 names that real maps use.
+
+**Waypoints are objects** with the name `*Waypoints/Waypoint` and the keys `waypointID` (int), `waypointName` and `waypointPathLabel1` to `3`. The start of player N is the waypoint `Player_N_Start`. The number of players of a map is the number of these waypoints, counted from 1 (`MapCache`).
 
 ### PolygonTriggers
 
-Polygonal area triggers for scripting, water zones, etc.
+`PolygonTrigger::ParsePolygonTriggersDataChunk`
 
-## Property Types
+```
+count   i32
+count × {
+  name          AsciiString
+  layer name    AsciiString      (version 4)
+  id            i32
+  is water      u8               (version 2 and up)
+  is river      u8, river start i32   (version 3 and up)
+  points        i32 count, then count × { x i32, y i32, z i32 }   world units
+}
+```
 
-Properties use a type-length-value encoding:
+### GlobalLighting
 
-| Type ID | Name | Size |
-|---------|------|------|
-| 0 | Boolean | 1 byte |
-| 1 | UInt32 | 4 bytes |
-| 2 | Int32 | 4 bytes |
-| 3 | ASCII String | u16 length + bytes |
-| 4 | Unicode String | u16 char_count + UTF-16LE bytes |
-| 5 | Float32 | 4 bytes |
+`WorldHeightMap::ParseLightingDataChunk`
 
-Property format: `type(u8) + key_index(u16) + value`
+```
+time of day   i32   1 = morning, 2 = afternoon, 3 = evening, 4 = night
+4 × {               one block for each time of day
+  terrain light 0, object light 0
+  object light 1, object light 2      (version 2 and up)
+  terrain light 1, terrain light 2    (version 3)
+}
+shadow color  u32   (optional)
+```
 
-## Map File Organization
+A light is nine `f32`: ambient r g b, diffuse r g b, direction x y z.
 
-On disk, maps are stored in folders:
+### WaypointsList
+
+`TerrainLogic::parseWaypointData`: `i32` count, then count × `{ from id i32, to id i32 }`. A link joins two waypoint objects into a path.
+
+## What the skirmish computer player needs
+
+The names come from `Scripts.h`; `ScriptActions.cpp`, `ScriptEngine.cpp` and `AISkirmishPlayer.cpp` use them. The directions and sizes are measured on the real maps.
+
+- Waypoint paths with the labels `CenterN`, `FlankN` and `BackdoorN` for each start N. A path leads **into** the base of player N: the computer player follows it to attack that player.
+- Areas `InnerPerimeterN` and `OuterPerimeterN` around each start, and `CombatZone`.
+- The skirmish sides described above.
+
+## Files of a map
+
 ```
 Maps/
-  MapName/
-    MapName.map      ← The binary map file
-    MapName.tga      ← Preview thumbnail (required, same name)
+  My Map/
+    My Map.map
+    My Map.tga      preview, optional
+    map.str         texts, optional
 ```
 
-Installation path:
-- `My Documents/Command & Conquer Generals Zero Hour Data/Maps/`
+The game only lists a map that sits in a folder with the same name. The preview is an uncompressed 32 bit TGA (type 2), 128 × 128 pixels, with the south row first.
 
-## Map Design Guidelines
+## Checks
 
-### Dimensions
-- Maximum recommended for AI: **400×400** heightmap cells
-- Minimum base area per player: **1000×1000 feet** (100×100 cells)
-- Border width: 10-20 cells (area outside is invisible in-game)
-
-### AI Waypoints (Required for Skirmish)
-Maps must include these waypoints for AI to function:
-- `Player_N_Start` — Spawn position per player
-- `InnerPerimeterN` — Polygon trigger defining buildable base zone
-- `OuterPerimeterN` — Polygon trigger for enemy detection
-- `CombatZone` — Covers all non-base territory
-- `SkirmishWorld` — Encompasses entire playable area
-- `CenterN`, `FlankN`, `BackDoorN` — Attack path waypoints per player
-
-### Resource Balance
-- Supply piles: max $3,750 each
-- Supply docks: max $30,000 each
-- Standard: ~2 supply docks per player
-- Tech buildings (oil derricks, hospitals) placed **outside bases** as contested objectives
-- Civilian bunkers: 1-2 per player area
-
-### Competitive Standards
-- Symmetrical resource access for all players
-- At least 3 attack paths per player (center, flank, backdoor)
-- No faction-specific buildings on neutral map
-- Oil derricks rotated -45° for flag visibility
-
-## References
-
-- [OpenSAGE](https://github.com/OpenSAGE/OpenSAGE) - Open-source SAGE engine reimplementation (C#)
-- [OpenSAGE Docs](https://opensage.readthedocs.io/) - SAGE format documentation
-- [C&C Labs WorldBuilder](https://www.cnclabs.com/maps/generals/worldbuilder/) - Official map editor docs
-- [TheSuperHackers/GeneralsRankedMaps](https://github.com/TheSuperHackers/GeneralsRankedMaps) - Community ranked maps
+`validate.py` holds these rules as code. `zh-map validate <map>` reports each broken rule with a code. An error means the game rejects the map or shows it wrong; a warning means a part of the map will not work as its maker expects. None of the 406 real maps has an error.

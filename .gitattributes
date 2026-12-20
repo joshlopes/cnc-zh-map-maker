@@ -1,0 +1,4 @@
+# Map files and pictures are bytes: no change of line ends on Windows.
+*.map binary
+*.tga binary
+*.png binary

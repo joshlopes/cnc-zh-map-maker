@@ -4,7 +4,7 @@ ENV WINEDEBUG=-all
 ENV PYTHON="wine /opt/wineprefix/drive_c/Python/python.exe"
 ENV WINEPREFIX=/opt/wineprefix
 
-# Install Python dependencies via Wine Python (no numpy/Pillow - not needed for GUI)
+# Install Python dependencies via Wine Python. The package itself needs none.
 RUN $PYTHON -m pip install --no-cache-dir \
     setuptools \
     wheel \
@@ -24,7 +24,7 @@ WORKDIR /app
 COPY src/ src/
 COPY pyproject.toml .
 
-# Install our package (without numpy/Pillow deps - they're optional for GUI)
+# Install our package
 RUN $PYTHON -m pip install --no-cache-dir --no-deps .
 
 # Create spec file
@@ -39,14 +39,20 @@ a = Analysis(
     datas=[],
     hiddenimports=[
         'cnc_zh_map_maker',
-        'cnc_zh_map_maker.map_file',
-        'cnc_zh_map_maker.builder',
-        'cnc_zh_map_maker.binary_io',
-        'cnc_zh_map_maker.data_model',
-        'cnc_zh_map_maker.refpack',
         'cnc_zh_map_maker.ai_generator',
-        'cnc_zh_map_maker.installer',
+        'cnc_zh_map_maker.builder',
+        'cnc_zh_map_maker.catalog',
+        'cnc_zh_map_maker.catalog_data',
+        'cnc_zh_map_maker.data_model',
+        'cnc_zh_map_maker.datachunk',
+        'cnc_zh_map_maker.generator',
         'cnc_zh_map_maker.gui',
+        'cnc_zh_map_maker.installer',
+        'cnc_zh_map_maker.map_file',
+        'cnc_zh_map_maker.preview',
+        'cnc_zh_map_maker.refpack',
+        'cnc_zh_map_maker.terrain',
+        'cnc_zh_map_maker.validate',
         'anthropic',
         'anthropic._client',
         'anthropic._base_client',
@@ -54,6 +60,8 @@ a = Analysis(
         'anthropic._response',
         'anthropic.resources',
         'anthropic.resources.messages',
+        'anthropic.resources.beta',
+        'anthropic.resources.beta.messages',
         'anthropic.types',
         'anthropic.types.message',
         'anthropic.types.content_block',
@@ -61,6 +69,9 @@ a = Analysis(
         'httpx',
         'httpx._transports',
         'httpx._transports.default',
+        'httpx2',
+        'httpx2._transports',
+        'httpx2._transports.default',
         'httpcore',
         'httpcore._sync',
         'httpcore._async',
