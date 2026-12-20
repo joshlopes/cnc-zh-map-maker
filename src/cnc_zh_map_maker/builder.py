@@ -414,13 +414,22 @@ class MapBuilder:
         start: tuple[float, float],
         end: tuple[float, float],
         width: float = 5.0,
+        max_slope: float | None = None,
     ) -> "MapBuilder":
         """Cut an even slope from ``start`` to ``end``, ``width`` cells to each side.
 
         Use it to make a way up a plateau or through a ridge. It also opens
         a wall made with ``cliff=True``, so add it after the wall.
+
+        A ramp between two heights that are far apart is a cliff if it is
+        short. With ``max_slope`` (world units for each cell) the ramp is never
+        steeper: it digs into the ground at ``start``, or fills it, as much as
+        that needs. The ground at ``end`` keeps its height.
         """
-        self._height_ops.append(("ramp", float(start[0]), float(start[1]), float(end[0]), float(end[1]), max(1.0, float(width))))
+        self._height_ops.append((
+            "ramp", float(start[0]), float(start[1]), float(end[0]), float(end[1]),
+            max(1.0, float(width)), max(0.0, float(max_slope or 0.0)),
+        ))
         return self
 
     def add_noise(self, amplitude: float = 2.0, scale: float = 24.0, seed: int | None = 0) -> "MapBuilder":
@@ -735,9 +744,13 @@ class MapBuilder:
                         if dist < width:
                             heights[gy * w + gx] += height * _smoothstep((width - dist) / side)
             elif kind == "ramp":
-                _, sx, sy, ex, ey, width = op
-                start_h = heights[self._index(sx, sy)]
-                end_h = heights[self._index(ex, ey)]
+                _, sx, sy, ex, ey, width, max_slope = op
+                # The file holds no height out of this range.
+                start_h = min(max(heights[self._index(sx, sy)], 0.0), MAX_HEIGHT)
+                end_h = min(max(heights[self._index(ex, ey)], 0.0), MAX_HEIGHT)
+                if max_slope:
+                    limit = max_slope * math.hypot(ex - sx, ey - sy)
+                    start_h = min(max(start_h, end_h - limit), end_h + limit)
                 reach = width * 1.6
                 x0 = max(0, int(math.floor(min(sx, ex) - reach)) + b)
                 x1 = min(w - 1, int(math.ceil(max(sx, ex) + reach)) + b)
@@ -805,7 +818,7 @@ class MapBuilder:
                 _, sx, sy, ex, ey, height, width, _ = op
                 paint_line(sx, sy, ex, ey, width, 1)
             elif kind == "ramp":
-                _, sx, sy, ex, ey, width = op
+                _, sx, sy, ex, ey, width, _max_slope = op
                 paint_line(sx, sy, ex, ey, width, 0)
             elif kind == "flatten":
                 _, cx, cy, radius, _blend = op

@@ -231,6 +231,44 @@ def test_plateau_with_cliff_sides_needs_a_ramp():
     assert not _codes(ramped.build()) & {"reach-start", "reach-supply"}
 
 
+def test_ramp_with_a_slope_limit_is_never_a_cliff():
+    def build(max_slope):
+        builder = _two_bases("Steep")
+        builder.set_base_elevation(10.0)
+        builder.add_plateau((22, 50), radius=12, height=145.0, edge_width=3.0, cliff=True)
+        builder.add_supply_dock(None, (22, 50))
+        # 145 world units in 12 cells: 12 for each cell.
+        builder.add_ramp((26, 50), (38, 50), width=4.0, max_slope=max_slope)
+        return builder.build()
+
+    assert "reach-supply" in _codes(build(None))
+
+    map_file = build(5.0)
+    assert "reach-supply" not in _codes(map_file)
+    # The ramp starts 60 units above its foot: it digs into the plateau.
+    hm = map_file.height_map
+    border = hm.border_size
+    assert hm.world_height(border + 38, border + 50) == pytest.approx(10.0, abs=0.7)
+    assert hm.world_height(border + 26, border + 50) == pytest.approx(70.0, abs=0.7)
+    assert hm.world_height(border + 16, border + 50) == pytest.approx(155.0, abs=0.7)
+
+
+def test_ramp_ends_at_heights_that_the_file_can_hold():
+    """Two plateaus on top of each other are higher than a height byte."""
+    builder = _two_bases("Stack")
+    builder.set_base_elevation(10.0)
+    for _ in range(2):
+        builder.add_plateau((22, 50), radius=10, height=120.0, edge_width=3.0)
+    builder.add_ramp((22, 50), (62, 50), width=4.0)
+    hm = builder.build().height_map
+    border = hm.border_size
+    top = 255 * 0.625
+    assert hm.world_height(border + 22, border + 50) == pytest.approx(top, abs=0.7)
+    assert hm.world_height(border + 62, border + 50) == pytest.approx(10.0, abs=0.7)
+    # An even slope from the top to the foot: half way is half the height.
+    assert hm.world_height(border + 42, border + 50) == pytest.approx((top + 10.0) / 2.0, abs=1.5)
+
+
 def test_same_input_gives_the_same_bytes():
     assert make_builder().build().to_bytes() == make_builder().build().to_bytes()
 
