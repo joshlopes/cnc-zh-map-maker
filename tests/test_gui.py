@@ -35,8 +35,9 @@ def test_self_test_makes_a_valid_map(tmp_path):
     assert done.returncode == 0
     assert report["players"] == 4
     assert report["errors"] == [] and report["warnings"] == [] and report["repairs"] == []
-    assert (out / "4 Players Desert" / "4 Players Desert.map").is_file()
-    assert (out / "4 Players Desert" / "4 Players Desert.tga").is_file()
+    assert report["form"] is True
+    assert (out / "Desert Pass 4P" / "Desert Pass 4P.map").is_file()
+    assert (out / "Desert Pass 4P" / "Desert Pass 4P.tga").is_file()
     assert not (home / ".cnc-zh-map-maker.json").exists()
 
 
@@ -62,3 +63,33 @@ def test_main_gives_the_result_of_the_self_test_as_exit_code(tmp_path, monkeypat
     with pytest.raises(SystemExit) as stop:
         gui.main()
     assert stop.value.code == 1
+
+
+def test_the_form_knows_every_choice_of_the_generator():
+    from cnc_zh_map_maker import generator, gui
+
+    assert sorted(gui.THEME_ORDER) == sorted(generator.THEMES)
+    switches = {key for key, value in generator.MapOptions().to_dict().items() if isinstance(value, bool)}
+    assert switches == set(gui.FEATURE_SWITCHES) | {"center_tech"}
+
+
+def test_the_info_panel_says_what_the_map_holds():
+    from cnc_zh_map_maker import generator, gui
+
+    options = generator.MapOptions(players=2, theme="snow", village=True)
+    generated = generator.build_map(generator.spec_from_options(options))
+    lines = gui._describe(generated, generated.map_file, generated.name)
+
+    assert lines[:3] == ["Snow Hill 2P", "2 players, 160 x 160 cells", "snow, afternoon"]
+    assert "✓ valid: the game rule checks pass" in lines
+    assert any(line.startswith("✓ computer player: ") for line in lines)
+    assert "  • Supply docks: 4" in lines
+    assert max(len(line) for line in lines) <= gui.INFO_COLUMNS
+
+
+def test_a_long_path_is_cut_at_the_start():
+    from cnc_zh_map_maker import gui
+
+    assert gui._short_path("C:/Maps") == "C:/Maps"
+    short = gui._short_path("C:/Users/someone/Documents/Command & Conquer Generals Zero Hour Data/Maps", 40)
+    assert len(short) == 40 and short.startswith("…") and short.endswith("Zero Hour Data/Maps")

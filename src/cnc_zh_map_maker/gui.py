@@ -1,9 +1,11 @@
 """Tkinter GUI for C&C Generals Zero Hour Map Maker.
 
-Modern dark-themed interface for generating maps from text descriptions.
-Layout: header / scrollable body / sticky action footer — so the primary
-actions (Generate / Install / Save) are always reachable regardless of
-window size.
+Layout: header / body / action footer. The body has the map form on the left
+and the preview on the right. The form has two tabs:
+
+- Options: a person picks players, theme, terrain and objects. No AI.
+- Describe in words: keywords set the options; with an API key, Claude
+  designs the map.
 
 The window needs only the standard library: the build of the Windows program
 leaves out numpy and Pillow.
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import json
 import queue
+import random
 import shutil
 import sys
 import tempfile
@@ -27,12 +30,34 @@ from pathlib import Path
 from typing import Optional
 
 from cnc_zh_map_maker.builder import save_map
-from cnc_zh_map_maker.generator import GeneratedMap
+from cnc_zh_map_maker.generator import (
+    GROUNDS,
+    LAYOUTS,
+    MIDDLES,
+    SIZE_WORDS,
+    SIZES,
+    TIMES,
+    TREE_AMOUNTS,
+    GeneratedMap,
+    MapOptions,
+    auto_name,
+    build_map,
+    options_from_text,
+    scaled_size,
+    spec_from_options,
+)
 from cnc_zh_map_maker.installer import get_zh_maps_folder, install_map
 from cnc_zh_map_maker.map_file import MapFile
 from cnc_zh_map_maker.preview import render_preview
 
-PREVIEW_PIXELS = 260
+PREVIEW_PIXELS = 320
+INFO_COLUMNS = 40         # the width of the info panel, in characters
+
+# The themes in the order of the form.
+THEME_ORDER = ("grass", "desert", "snow", "sand", "dirt", "rock", "mud", "urban")
+# The switches of the Features row: fields of MapOptions that are on or off.
+# The switch for ``center_tech`` sits in the Middle row.
+FEATURE_SWITCHES = ("chokepoints", "forests", "rocks", "village")
 
 
 CONFIG_FILE = Path.home() / ".cnc-zh-map-maker.json"
@@ -55,6 +80,8 @@ COLORS = {
     "success_h": "#34d399",
     "warn":      "#f59e0b",
     "info":      "#60a5fa",
+    "select":    "#2f5fa8",
+    "select_h":  "#3a70c2",
 }
 
 FONT_DISPLAY = ("Segoe UI", 22, "bold")
@@ -114,18 +141,103 @@ class HoverButton(tk.Button):
             self._hover_fg = hover_fg
 
 
+class Segmented(tk.Frame):
+    """A row of buttons for one choice. With ``multiple``, each button is a switch.
+
+    The frame has the colour of the border and the buttons sit one pixel
+    apart, so the border looks the same on Windows, Linux and macOS.
+    """
+
+    def __init__(self, master, values, selected, command=None, labels=None, multiple=False):
+        c = COLORS
+        super().__init__(master, bg=c["surface"])
+        self._multiple = multiple
+        self._command = command
+        self._selected = set(selected) if multiple else {selected}
+        self._disabled: set = set()
+        self._hover = None
+        self._buttons: dict = {}
+        # Switches have a border each. The buttons of one choice share a border.
+        shared = None if multiple else tk.Frame(self, bg=c["border"], padx=1, pady=1)
+        if shared is not None:
+            shared.pack(side="left")
+        for index, value in enumerate(values):
+            if shared is None:
+                holder = tk.Frame(self, bg=c["border"], padx=1, pady=1)
+                holder.pack(side="left", padx=(0, 6))
+            else:
+                holder = shared
+            button = tk.Button(
+                holder, text=(labels or {}).get(value, str(value).capitalize()),
+                command=lambda v=value: self._click(v),
+                font=FONT_SMALL, relief="flat", bd=0, highlightthickness=0,
+                padx=8, pady=4, cursor="hand2",
+                disabledforeground=c["text_mute"],
+            )
+            button.pack(side="left", padx=(1 if shared is not None and index else 0, 0))
+            button.bind("<Enter>", lambda _, v=value: self._set_hover(v))
+            button.bind("<Leave>", lambda _: self._set_hover(None))
+            self._buttons[value] = button
+        self._paint()
+
+    def get(self):
+        """The selected value, or the set of the switches that are on."""
+        if self._multiple:
+            return set(self._selected)
+        return next(iter(self._selected))
+
+    def set(self, selected) -> None:
+        self._selected = set(selected) if self._multiple else {selected}
+        self._paint()
+
+    def set_enabled(self, value, enabled: bool) -> None:
+        (self._disabled.discard if enabled else self._disabled.add)(value)
+        self._paint()
+
+    def _click(self, value) -> None:
+        if value in self._disabled:
+            return
+        if self._multiple:
+            self._selected ^= {value}
+        else:
+            self._selected = {value}
+        self._paint()
+        if self._command:
+            self._command()
+
+    def _set_hover(self, value) -> None:
+        self._hover = value
+        self._paint()
+
+    def _paint(self) -> None:
+        c = COLORS
+        for value, button in self._buttons.items():
+            hover = value == self._hover
+            if value in self._disabled:
+                button.config(state="disabled", bg=c["input"], cursor="arrow")
+            elif value in self._selected:
+                colour = c["select_h"] if hover else c["select"]
+                button.config(state="normal", bg=colour, fg="white", cursor="hand2",
+                              activebackground=c["select_h"], activeforeground="white")
+            else:
+                button.config(state="normal", bg=c["surface_2"] if hover else c["input"],
+                              fg=c["text"] if hover else c["text_dim"], cursor="hand2",
+                              activebackground=c["surface_2"], activeforeground=c["text"])
+
+
 class MapMakerApp:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("C&C Zero Hour — Map Maker")
         self.root.configure(bg=COLORS["bg"])
-        self._set_geometry(960, 820, min_width=720, min_height=600)
+        self._set_geometry(1040, 830, min_width=980, min_height=560)
 
         self.config = load_config()
         self.current_map: Optional[MapFile] = None
         self.current_map_name: str = ""
         self.generated: Optional[GeneratedMap] = None
         self.temp_dir: Optional[Path] = None
+        self.tab = "options"
         self._preview_image = None
         # The worker thread puts its result here. Only the main thread may
         # call Tk, so the main thread polls this queue.
@@ -133,15 +245,19 @@ class MapMakerApp:
 
         self._setup_styles()
         self._build_ui()
+        self._apply_options(MapOptions.from_dict(self.config.get("options")))
+        self._show_tab("describe" if self.config.get("tab") == "describe" else "options")
         self._update_maps_folder()
         self._refresh_api_status()
 
         self.root.bind("<Control-Return>", lambda _: self._generate())
 
     def _set_geometry(self, w, h, *, min_width, min_height):
-        self.root.minsize(min_width, min_height)
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
+        # A small screen gets a smaller window; the body scrolls then.
+        w, h = min(w, sw - 40), min(h, sh - 90)
+        self.root.minsize(min(min_width, w), min(min_height, h))
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2 - 30)
         self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -161,8 +277,6 @@ class MapMakerApp:
     # Layout
     # ------------------------------------------------------------------
     def _build_ui(self):
-        c = COLORS
-
         self.root.rowconfigure(1, weight=1)
         self.root.columnconfigure(0, weight=1)
 
@@ -172,7 +286,7 @@ class MapMakerApp:
 
     def _build_header(self):
         c = COLORS
-        header = tk.Frame(self.root, bg=c["bg"], padx=24, pady=18)
+        header = tk.Frame(self.root, bg=c["bg"], padx=16, pady=12)
         header.grid(row=0, column=0, sticky="ew")
 
         title_row = tk.Frame(header, bg=c["bg"])
@@ -181,14 +295,14 @@ class MapMakerApp:
         tk.Label(title_row, text="ZH Map Maker", font=FONT_DISPLAY,
                  fg=c["primary"], bg=c["bg"]).pack(side="left")
         tk.Label(title_row,
-                 text="AI-generated maps for C&C Generals: Zero Hour",
+                 text="Skirmish maps for C&C Generals: Zero Hour",
                  font=FONT_SMALL, fg=c["text_dim"], bg=c["bg"]).pack(
             side="left", padx=(14, 0), pady=(12, 0))
 
     def _build_body(self):
         c = COLORS
         body_outer = tk.Frame(self.root, bg=c["bg"])
-        body_outer.grid(row=1, column=0, sticky="nsew", padx=24)
+        body_outer.grid(row=1, column=0, sticky="nsew", padx=16)
         body_outer.rowconfigure(0, weight=1)
         body_outer.columnconfigure(0, weight=1)
 
@@ -196,13 +310,21 @@ class MapMakerApp:
         scrollbar = ttk.Scrollbar(body_outer, orient="vertical",
                                   style="Modern.Vertical.TScrollbar",
                                   command=canvas.yview)
-        canvas.configure(yscrollcommand=scrollbar.set)
         canvas.grid(row=0, column=0, sticky="nsew")
         self.body_canvas = canvas
-        scrollbar.grid(row=0, column=1, sticky="ns")
 
         body = tk.Frame(canvas, bg=c["bg"])
         body_window = canvas.create_window((0, 0), window=body, anchor="nw")
+
+        def _set_scroll(first, last):
+            # The scrollbar shows only when the window is too small for the body.
+            if float(first) <= 0.0 and float(last) >= 1.0:
+                scrollbar.grid_remove()
+            else:
+                scrollbar.grid(row=0, column=1, sticky="ns")
+            scrollbar.set(first, last)
+
+        canvas.configure(yscrollcommand=_set_scroll)
 
         def _on_body_configure(_=None):
             canvas.configure(scrollregion=canvas.bbox("all"))
@@ -213,11 +335,15 @@ class MapMakerApp:
         body.bind("<Configure>", _on_body_configure)
         canvas.bind("<Configure>", _on_canvas_configure)
 
+        def _can_scroll() -> bool:
+            first, last = canvas.yview()
+            return first > 0.0 or last < 1.0
+
         # Mouse-wheel scroll only when pointer is inside the body
         def _on_enter(_):
             canvas.bind_all("<MouseWheel>", _on_mousewheel)
-            canvas.bind_all("<Button-4>",   lambda e: canvas.yview_scroll(-1, "units"))
-            canvas.bind_all("<Button-5>",   lambda e: canvas.yview_scroll( 1, "units"))
+            canvas.bind_all("<Button-4>",   lambda e: _can_scroll() and canvas.yview_scroll(-1, "units"))
+            canvas.bind_all("<Button-5>",   lambda e: _can_scroll() and canvas.yview_scroll( 1, "units"))
 
         def _on_leave(_):
             canvas.unbind_all("<MouseWheel>")
@@ -225,13 +351,14 @@ class MapMakerApp:
             canvas.unbind_all("<Button-5>")
 
         def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            if _can_scroll():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
         canvas.bind("<Enter>", _on_enter)
         canvas.bind("<Leave>", _on_leave)
 
-        self._build_settings_card(body)
-        self._build_description_card(body)
+        body.columnconfigure(0, weight=1)
+        self._build_map_card(body)
         self._build_preview_card(body)
 
     def _build_footer(self):
@@ -241,8 +368,24 @@ class MapMakerApp:
         divider = tk.Frame(self.root, bg=c["border"], height=1)
         divider.grid(row=2, column=0, sticky="ew")
 
-        footer = tk.Frame(self.root, bg=c["surface"], padx=24, pady=14)
-        footer.grid(row=3, column=0, sticky="ew")
+        footer_outer = tk.Frame(self.root, bg=c["surface"], padx=16, pady=12)
+        footer_outer.grid(row=3, column=0, sticky="ew")
+        footer = tk.Frame(footer_outer, bg=c["surface"])
+        footer.pack(fill="x")
+
+        # Where "Install to Game" puts the map.
+        folder_row = tk.Frame(footer_outer, bg=c["surface"])
+        folder_row.pack(fill="x", pady=(10, 0))
+        tk.Label(folder_row, text="Zero Hour maps folder:", font=FONT_SMALL,
+                 fg=c["text_mute"], bg=c["surface"]).pack(side="left")
+        self.folder_label = tk.Label(folder_row, text="Detecting…", anchor="w",
+                                     font=FONT_SMALL, fg=c["text_dim"], bg=c["surface"])
+        self.folder_label.pack(side="left", padx=(6, 10))
+        HoverButton(folder_row, text="Change…", command=self._browse_folder,
+                    font=FONT_SMALL, bg=c["surface_2"], hover_bg=c["info"],
+                    fg=c["text"], hover_fg="white",
+                    relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                    padx=10, pady=2).pack(side="left")
 
         self.generate_btn = HoverButton(
             footer, text="Generate Map", command=self._generate,
@@ -283,25 +426,211 @@ class MapMakerApp:
     # ------------------------------------------------------------------
     # Cards
     # ------------------------------------------------------------------
-    def _build_settings_card(self, parent):
+    def _build_map_card(self, parent):
         c = COLORS
-        card = tk.Frame(parent, bg=c["surface"], padx=18, pady=16,
+        card = tk.Frame(parent, bg=c["surface"], padx=18, pady=14,
                         highlightthickness=1, highlightbackground=c["border"])
-        card.pack(fill="x", pady=(8, 12))
+        card.grid(row=0, column=0, sticky="nsew", pady=(4, 10), padx=(0, 12))
 
-        head = tk.Frame(card, bg=c["surface"])
-        head.pack(fill="x", pady=(0, 12))
-        tk.Label(head, text="Settings", font=FONT_HEADING,
-                 fg=c["text"], bg=c["surface"]).pack(side="left")
-        self.api_status = tk.Label(head, text="• no API key",
-                                   font=FONT_SMALL, fg=c["warn"], bg=c["surface"])
+        tabs = tk.Frame(card, bg=c["surface"])
+        tabs.pack(fill="x", pady=(0, 12))
+        self._tabs: dict = {}
+        for key, text in (("options", "Options"), ("describe", "Describe in words")):
+            holder = tk.Frame(tabs, bg=c["surface"])
+            holder.pack(side="left", padx=(0, 20))
+            button = tk.Button(
+                holder, text=text, command=lambda k=key: self._show_tab(k),
+                font=FONT_HEADING, relief="flat", bd=0, highlightthickness=0,
+                bg=c["surface"], activebackground=c["surface"],
+                activeforeground=c["text"], cursor="hand2", padx=0, pady=2,
+            )
+            button.pack()
+            line = tk.Frame(holder, height=2, bg=c["surface"])
+            line.pack(fill="x")
+            self._tabs[key] = (button, line)
+        tk.Label(tabs, text="Ctrl+Enter to generate", font=FONT_SMALL,
+                 fg=c["text_mute"], bg=c["surface"]).pack(side="right")
+
+        self._tab_frames = {
+            "options": tk.Frame(card, bg=c["surface"]),
+            "describe": tk.Frame(card, bg=c["surface"]),
+        }
+        self._build_options(self._tab_frames["options"])
+        self._build_describe(self._tab_frames["describe"])
+
+    def _show_tab(self, key: str):
+        c = COLORS
+        self.tab = key
+        for name, frame in self._tab_frames.items():
+            button, line = self._tabs[name]
+            if name == key:
+                frame.pack(fill="both", expand=True)
+                button.config(fg=c["text"])
+                line.config(bg=c["primary"])
+            else:
+                frame.pack_forget()
+                button.config(fg=c["text_dim"])
+                line.config(bg=c["surface"])
+
+    def _row(self, parent, label: str, gap: int = 0) -> tk.Frame:
+        """A line of the form: the name of the option, then its control."""
+        c = COLORS
+        row = tk.Frame(parent, bg=c["surface"])
+        row.pack(fill="x", pady=(4 + gap, 4))
+        tk.Label(row, text=label, width=9, anchor="w", font=FONT_SMALL,
+                 fg=c["text_dim"], bg=c["surface"]).pack(side="left")
+        return row
+
+    def _hint(self, row, text: str = "") -> tk.Label:
+        c = COLORS
+        label = tk.Label(row, text=text, anchor="w", font=FONT_SMALL, fg=c["text_mute"], bg=c["surface"])
+        label.pack(side="left", padx=(10, 0))
+        return label
+
+    def _entry(self, row, variable, width: int, **kwargs) -> tk.Entry:
+        """A text field. The frame around it gives the text room and a border."""
+        c = COLORS
+        holder = tk.Frame(row, bg=c["input"], padx=8, pady=5,
+                          highlightthickness=1, highlightbackground=c["border"])
+        holder.pack(side="left")
+        entry = tk.Entry(
+            holder, textvariable=variable, width=width, font=FONT_BODY,
+            bg=c["input"], fg=c["text"], insertbackground=c["text"],
+            relief="flat", bd=0, highlightthickness=0, **kwargs,
+        )
+        entry.pack()
+        entry.bind("<FocusIn>", lambda _: holder.config(highlightbackground=c["primary"]))
+        entry.bind("<FocusOut>", lambda _: holder.config(highlightbackground=c["border"]))
+        return entry
+
+    def _build_options(self, frame):
+        changed = self._on_options_changed
+        defaults = MapOptions()
+
+        row = self._row(frame, "Name")
+        self.name_var = tk.StringVar()
+        self.name_var.trace_add("write", lambda *_: changed())
+        self._entry(row, self.name_var, 24)
+        self.name_hint = self._hint(row)
+
+        row = self._row(frame, "Players", gap=6)
+        self.players_seg = Segmented(row, list(range(2, 9)), defaults.players, changed)
+        self.players_seg.pack(side="left")
+
+        row = self._row(frame, "Theme")
+        self.theme_seg = Segmented(row, THEME_ORDER, defaults.theme, changed)
+        self.theme_seg.pack(side="left")
+
+        row = self._row(frame, "Time")
+        self.time_seg = Segmented(row, list(TIMES), defaults.time_of_day, changed)
+        self.time_seg.pack(side="left")
+
+        row = self._row(frame, "Size")
+        self.size_seg = Segmented(row, SIZES, defaults.size, changed)
+        self.size_seg.pack(side="left")
+        self.size_hint = self._hint(row)
+
+        row = self._row(frame, "Bases")
+        self.layout_seg = Segmented(row, LAYOUTS, defaults.layout, changed)
+        self.layout_seg.pack(side="left")
+        self.layout_hint = self._hint(row)
+
+        row = self._row(frame, "Ground", gap=6)
+        self.ground_seg = Segmented(row, list(GROUNDS), defaults.ground, changed)
+        self.ground_seg.pack(side="left")
+
+        row = self._row(frame, "Middle")
+        self.middle_seg = Segmented(row, MIDDLES, defaults.middle, changed)
+        self.middle_seg.pack(side="left")
+        # A tech building in the middle of the map: something to fight for.
+        self.tech_seg = Segmented(
+            row, ("center_tech",), ["center_tech"] if defaults.center_tech else [], changed,
+            labels={"center_tech": "Tech building"}, multiple=True,
+        )
+        self.tech_seg.pack(side="left", padx=(10, 0))
+
+        row = self._row(frame, "Features")
+        self.feature_seg = Segmented(
+            row, FEATURE_SWITCHES, [key for key in FEATURE_SWITCHES if getattr(defaults, key)], changed,
+            multiple=True,
+        )
+        self.feature_seg.pack(side="left")
+
+        row = self._row(frame, "Trees", gap=6)
+        self.trees_seg = Segmented(row, list(TREE_AMOUNTS), defaults.trees, changed)
+        self.trees_seg.pack(side="left")
+
+        row = self._row(frame, "Supplies")
+        self.supplies_seg = Segmented(row, [1, 2, 3], defaults.supplies, changed)
+        self.supplies_seg.pack(side="left")
+        self._hint(row, "supply docks for each player")
+
+        row = self._row(frame, "Oil")
+        self.oil_seg = Segmented(row, [0, 1, 2], defaults.oil, changed)
+        self.oil_seg.pack(side="left")
+        self._hint(row, "oil derricks for each player")
+
+        row = self._row(frame, "Seed", gap=6)
+        self.seed_var = tk.StringVar(value=str(defaults.seed))
+        self.seed_var.trace_add("write", lambda *_: changed())
+        digits = self.root.register(lambda text: text == "" or (text.isdigit() and len(text) <= 9))
+        self._entry(row, self.seed_var, 10, validate="key", validatecommand=(digits, "%P"))
+        c = COLORS
+        HoverButton(row, text="New", command=self._new_seed,
+                    font=FONT_SMALL, bg=c["surface_2"], hover_bg=c["info"],
+                    fg=c["text"], hover_fg="white", relief="flat", bd=0,
+                    highlightthickness=0, cursor="hand2", padx=10, pady=4).pack(side="left", padx=(8, 0))
+        self._hint(row, "changes the small details")
+
+        tk.Label(frame, text="These options need no AI and no network. Every combination gives a map "
+                             "that passes the checks of the game rules.",
+                 font=FONT_SMALL, fg=c["text_mute"], bg=c["surface"],
+                 wraplength=460, justify="left").pack(anchor="w", pady=(14, 0))
+
+    def _build_describe(self, frame):
+        c = COLORS
+        tk.Label(frame, text="Describe your map", font=FONT_SMALL,
+                 fg=c["text_dim"], bg=c["surface"]).pack(anchor="w")
+        self.desc_text = tk.Text(frame, height=5, width=40, font=("Segoe UI", 11),
+                                 bg=c["input"], fg=c["text"],
+                                 insertbackground=c["text"],
+                                 relief="flat", bd=0, wrap="word",
+                                 padx=12, pady=10,
+                                 highlightthickness=1,
+                                 highlightbackground=c["border"],
+                                 highlightcolor=c["primary"])
+        self.desc_text.pack(fill="x", pady=(4, 0))
+        self.desc_text.insert("1.0",
+                              "4-player desert map with a central plateau and oil derricks")
+
+        tk.Label(frame, text="Try:", font=FONT_SMALL,
+                 fg=c["text_mute"], bg=c["surface"]).pack(anchor="w", pady=(10, 2))
+        examples = tk.Frame(frame, bg=c["surface"])
+        examples.pack(anchor="w")
+        for index, ex in enumerate([
+            "2p desert plateau with oil",
+            "4p snow mountains with chokepoints",
+            "8p urban sprawl",
+            "2p forest chokepoints",
+        ]):
+            HoverButton(examples, text=ex,
+                        command=lambda e=ex: self._set_example(e),
+                        font=FONT_SMALL, bg=c["surface_2"], hover_bg=c["info"],
+                        fg=c["text_dim"], hover_fg="white",
+                        relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                        padx=10, pady=4).grid(row=index // 2, column=index % 2,
+                                              sticky="w", padx=(0, 6), pady=3)
+
+        head = tk.Frame(frame, bg=c["surface"])
+        head.pack(fill="x", pady=(18, 0))
+        tk.Label(head, text="Anthropic API key (optional)", font=FONT_SMALL,
+                 fg=c["text_dim"], bg=c["surface"]).pack(side="left")
+        self.api_status = tk.Label(head, text="", font=FONT_SMALL,
+                                   fg=c["warn"], bg=c["surface"])
         self.api_status.pack(side="right")
 
-        tk.Label(card, text="Anthropic API Key", font=FONT_SMALL,
-                 fg=c["text_dim"], bg=c["surface"]).pack(anchor="w")
-        api_row = tk.Frame(card, bg=c["surface"])
+        api_row = tk.Frame(frame, bg=c["surface"])
         api_row.pack(fill="x", pady=(4, 6))
-
         self.api_key_var = tk.StringVar(value=self.config.get("api_key", ""))
         self.api_key_var.trace_add("write", lambda *_: self._refresh_api_status())
         self.api_entry = tk.Entry(
@@ -313,113 +642,133 @@ class MapMakerApp:
         )
         self.api_entry.pack(side="left", fill="x", expand=True,
                             ipady=8, padx=(0, 8))
-
         HoverButton(api_row, text="Save", command=self._save_api_key,
                     font=FONT_BODY, bg=c["surface_2"], hover_bg=c["info"],
                     fg=c["text"], hover_fg="white",
-                    relief="flat", bd=0, cursor="hand2",
+                    relief="flat", bd=0, highlightthickness=0, cursor="hand2",
                     padx=18, pady=7).pack(side="left")
 
-        tk.Label(card,
-                 text="Without a key, the app reads keywords in the description: players, theme, "
-                      "size, hills, plateau, chokepoints, valley, forest, rocks, village, oil.",
+        tk.Label(frame,
+                 text="Without a key, the app reads keywords in the description and sets the "
+                      "options with them: players, theme, size, hills, plateau, chokepoints, valley, "
+                      "forest, rocks, village, oil. With a key, Claude designs the map from the "
+                      "description.",
                  font=FONT_SMALL, fg=c["text_mute"], bg=c["surface"],
-                 wraplength=820, justify="left").pack(anchor="w", pady=(0, 14))
-
-        tk.Label(card, text="Zero Hour Maps Folder", font=FONT_SMALL,
-                 fg=c["text_dim"], bg=c["surface"]).pack(anchor="w")
-        folder_row = tk.Frame(card, bg=c["surface"])
-        folder_row.pack(fill="x", pady=(4, 0))
-
-        self.folder_label = tk.Label(folder_row, text="Detecting…", anchor="w",
-                                     font=("Consolas", 9), fg=c["text_dim"],
-                                     bg=c["input"], padx=12, pady=8)
-        self.folder_label.pack(side="left", fill="x", expand=True,
-                               padx=(0, 8), ipady=0)
-
-        HoverButton(folder_row, text="Browse", command=self._browse_folder,
-                    font=FONT_BODY, bg=c["surface_2"], hover_bg=c["info"],
-                    fg=c["text"], hover_fg="white",
-                    relief="flat", bd=0, cursor="hand2",
-                    padx=18, pady=7).pack(side="left")
-
-    def _build_description_card(self, parent):
-        c = COLORS
-        card = tk.Frame(parent, bg=c["surface"], padx=18, pady=16,
-                        highlightthickness=1, highlightbackground=c["border"])
-        card.pack(fill="x", pady=(0, 12))
-
-        head = tk.Frame(card, bg=c["surface"])
-        head.pack(fill="x", pady=(0, 8))
-        tk.Label(head, text="Describe your map", font=FONT_HEADING,
-                 fg=c["text"], bg=c["surface"]).pack(side="left")
-        tk.Label(head, text="Ctrl+Enter to generate", font=FONT_SMALL,
-                 fg=c["text_mute"], bg=c["surface"]).pack(side="right")
-
-        self.desc_text = tk.Text(card, height=4, font=("Segoe UI", 11),
-                                 bg=c["input"], fg=c["text"],
-                                 insertbackground=c["text"],
-                                 relief="flat", bd=0, wrap="word",
-                                 padx=12, pady=10,
-                                 highlightthickness=1,
-                                 highlightbackground=c["border"],
-                                 highlightcolor=c["primary"])
-        self.desc_text.pack(fill="x")
-        self.desc_text.insert("1.0",
-                              "4-player desert map with a central plateau and oil derricks")
-
-        ex_row = tk.Frame(card, bg=c["surface"])
-        ex_row.pack(fill="x", pady=(10, 0))
-        tk.Label(ex_row, text="Try:", font=FONT_SMALL,
-                 fg=c["text_mute"], bg=c["surface"]).pack(side="left",
-                                                          padx=(0, 8))
-        for ex in [
-            "2p desert plateau with oil",
-            "4p snow mountains with chokepoints",
-            "8p urban sprawl",
-            "2p forest chokepoints",
-        ]:
-            HoverButton(ex_row, text=ex,
-                        command=lambda e=ex: self._set_example(e),
-                        font=FONT_SMALL, bg=c["surface_2"], hover_bg=c["info"],
-                        fg=c["text_dim"], hover_fg="white",
-                        relief="flat", bd=0, cursor="hand2",
-                        padx=10, pady=4).pack(side="left", padx=3)
+                 wraplength=460, justify="left").pack(anchor="w")
 
     def _build_preview_card(self, parent):
         c = COLORS
-        card = tk.Frame(parent, bg=c["surface"], padx=18, pady=16,
+        card = tk.Frame(parent, bg=c["surface"], padx=18, pady=14,
                         highlightthickness=1, highlightbackground=c["border"])
-        card.pack(fill="both", expand=True, pady=(0, 18))
+        card.grid(row=0, column=1, sticky="nsew", pady=(4, 10))
 
-        tk.Label(card, text="Preview", font=FONT_HEADING,
-                 fg=c["text"], bg=c["surface"]).pack(anchor="w", pady=(0, 12))
+        head = tk.Frame(card, bg=c["surface"])
+        head.pack(fill="x", pady=(2, 10))
+        tk.Label(head, text="Preview", font=FONT_HEADING,
+                 fg=c["text"], bg=c["surface"]).pack(side="left")
+        # The legend: the marks have the colours of the marks on the map.
+        for mark, colour, text in reversed((
+            ("●", c["primary"], "start"),
+            ("■", "#ffd21f", "supply dock"),
+            ("◆", c["info"], "tech"),
+        )):
+            tk.Label(head, text=text, font=FONT_SMALL, fg=c["text_mute"],
+                     bg=c["surface"]).pack(side="right")
+            tk.Label(head, text=mark, font=FONT_SMALL, fg=colour,
+                     bg=c["surface"]).pack(side="right", padx=(12, 3))
 
-        inner = tk.Frame(card, bg=c["surface"])
-        inner.pack(fill="both", expand=True)
-
-        left = tk.Frame(inner, bg=c["surface"])
-        left.pack(side="left", anchor="n", padx=(0, 16))
-        self.canvas = tk.Canvas(left, width=PREVIEW_PIXELS, height=PREVIEW_PIXELS,
+        self.canvas = tk.Canvas(card, width=PREVIEW_PIXELS, height=PREVIEW_PIXELS,
                                 bg=c["input"], highlightthickness=1,
                                 highlightbackground=c["border"], bd=0)
         self.canvas.pack()
-        tk.Label(left, text="●  start     ■  supply dock     ◆  tech building",
-                 font=FONT_SMALL, fg=c["text_mute"], bg=c["surface"]).pack(pady=(8, 0))
-        self.canvas.create_text(130, 130,
-            text="Map preview\nappears here\nafter generating",
+        self.canvas.create_text(PREVIEW_PIXELS // 2, PREVIEW_PIXELS // 2,
+            text="The map preview\nappears here\nafter Generate Map",
             fill=c["text_mute"], font=FONT_SMALL, justify="center")
 
-        info_wrap = tk.Frame(inner, bg=c["input"], padx=14, pady=12,
+        info_wrap = tk.Frame(card, bg=c["input"], padx=12, pady=10,
                              highlightthickness=1,
                              highlightbackground=c["border"])
-        info_wrap.pack(side="left", fill="both", expand=True)
-
-        self.info_text = tk.Text(info_wrap, font=FONT_MONO,
+        info_wrap.pack(fill="both", expand=True, pady=(10, 0))
+        self.info_text = tk.Text(info_wrap, font=("Consolas", 9),
                                  bg=c["input"], fg=c["text"], relief="flat",
                                  wrap="word", bd=0, state="disabled",
-                                 height=16, highlightthickness=0)
+                                 height=14, width=INFO_COLUMNS, highlightthickness=0)
         self.info_text.pack(fill="both", expand=True)
+        self.info_text.tag_configure("good", foreground=c["success"])
+        self.info_text.tag_configure("bad", foreground=c["primary"])
+        self.info_text.tag_configure("dim", foreground=c["text_mute"])
+        self._set_info([
+            "No map yet.",
+            "",
+            "Pick the options and press Generate Map.",
+            "The app checks each map against the",
+            "rules of the game.",
+        ], dim=True)
+
+    # ------------------------------------------------------------------
+    # Options
+    # ------------------------------------------------------------------
+    def _read_options(self) -> MapOptions:
+        """The choices of the form."""
+        features = self.feature_seg.get()
+        return MapOptions(
+            name=self.name_var.get().strip(),
+            players=self.players_seg.get(),
+            theme=self.theme_seg.get(),
+            time_of_day=self.time_seg.get(),
+            size=self.size_seg.get(),
+            layout=self.layout_seg.get(),
+            ground=self.ground_seg.get(),
+            middle=self.middle_seg.get(),
+            trees=self.trees_seg.get(),
+            supplies=self.supplies_seg.get(),
+            oil=self.oil_seg.get(),
+            seed=int(self.seed_var.get() or 1),
+            center_tech=bool(self.tech_seg.get()),
+            **{key: key in features for key in FEATURE_SWITCHES},
+        )
+
+    def _apply_options(self, options: MapOptions) -> None:
+        """Put choices in the form."""
+        self._loading = True
+        self.name_var.set(options.name)
+        self.players_seg.set(options.players)
+        self.theme_seg.set(options.theme)
+        self.time_seg.set(options.time_of_day)
+        self.size_seg.set(options.size)
+        self.layout_seg.set(options.layout)
+        self.ground_seg.set(options.ground)
+        self.middle_seg.set(options.middle)
+        self.feature_seg.set([key for key in FEATURE_SWITCHES if getattr(options, key)])
+        self.tech_seg.set(["center_tech"] if options.center_tech else [])
+        self.trees_seg.set(options.trees)
+        self.supplies_seg.set(options.supplies)
+        self.oil_seg.set(options.oil)
+        self.seed_var.set(str(options.seed))
+        self._loading = False
+        self._on_options_changed(by_person=False)
+
+    def _on_options_changed(self, by_person: bool = True) -> None:
+        if getattr(self, "_loading", True):
+            return
+        players = self.players_seg.get()
+        # Corners and sides need 2 or 4 players. Other numbers go on a circle.
+        boxed = players in (2, 4)
+        for value in ("corners", "sides"):
+            self.layout_seg.set_enabled(value, boxed)
+        if not boxed and self.layout_seg.get() in ("corners", "sides"):
+            self.layout_seg.set("auto")
+        self.layout_hint.config(text="" if boxed else "2 or 4 players only")
+
+        options = self._read_options()
+        self.name_hint.config(text="" if options.name else f"empty: {auto_name(options)}")
+        width, height = scaled_size(players, SIZE_WORDS[options.size])
+        self.size_hint.config(text=f"{width} x {height} cells")
+        if by_person and self.current_map is not None and self.tab == "options":
+            self._set_status("Options changed. Press Generate Map.", COLORS["warn"])
+
+    def _new_seed(self):
+        self.seed_var.set(str(random.randint(1, 99999)))
 
     # ------------------------------------------------------------------
     # Behavior
@@ -430,9 +779,15 @@ class MapMakerApp:
 
     def _save_api_key(self):
         self.config["api_key"] = self.api_key_var.get().strip()
-        save_config(self.config)
+        self._save_config()
         self._set_status("API key saved", COLORS["success"])
         self._refresh_api_status()
+
+    def _save_config(self) -> None:
+        try:
+            save_config(self.config)
+        except OSError:
+            pass    # a home folder that cannot be written must not stop the work
 
     def _refresh_api_status(self):
         if (self.api_key_var.get() or "").strip():
@@ -444,21 +799,19 @@ class MapMakerApp:
         folder = filedialog.askdirectory(title="Select Zero Hour Maps Folder")
         if folder:
             self.config["maps_folder"] = folder
-            save_config(self.config)
-            self.folder_label.config(text=folder, fg=COLORS["success"])
+            self._save_config()
+            self.folder_label.config(text=_short_path(folder), fg=COLORS["text_dim"])
 
     def _update_maps_folder(self):
         custom = self.config.get("maps_folder")
         if custom and Path(custom).exists():
-            self.folder_label.config(text=custom, fg=COLORS["success"])
+            self.folder_label.config(text=_short_path(custom), fg=COLORS["text_dim"])
             return
         detected = get_zh_maps_folder()
         if detected:
-            self.folder_label.config(text=str(detected), fg=COLORS["success"])
+            self.folder_label.config(text=_short_path(str(detected)), fg=COLORS["text_dim"])
         else:
-            self.folder_label.config(
-                text="Not found — click Browse to set",
-                fg=COLORS["warn"])
+            self.folder_label.config(text="not found", fg=COLORS["warn"])
 
     def _set_status(self, text: str, color: str = None):
         self.status_label.config(text=text, fg=color or COLORS["text_dim"])
@@ -467,29 +820,41 @@ class MapMakerApp:
     def _generate(self):
         if str(self.generate_btn["state"]) == "disabled":
             return
-        description = self.desc_text.get("1.0", "end").strip()
-        if not description:
-            messagebox.showwarning("Empty", "Please describe the map you want to create.")
-            return
+        if self.tab == "describe":
+            description = self.desc_text.get("1.0", "end").strip()
+            if not description:
+                messagebox.showwarning("Empty", "Please describe the map you want to create.")
+                return
+            api_key = self.api_key_var.get().strip()
+            if api_key:
+                job = ("describe", description, api_key)
+            else:
+                # Keyword mode: the keywords set the options, and the form shows them.
+                self._apply_options(options_from_text(description))
+                job = ("options", self._read_options())
+        else:
+            job = ("options", self._read_options())
+        if job[0] == "options":
+            self.config["options"] = job[1].to_dict()
+        self.config["tab"] = self.tab
+        self._save_config()
 
-        api_key = self.api_key_var.get().strip()
         self.generate_btn.config(state="disabled", text="Generating…")
         self._set_status("Creating map…", COLORS["warn"])
 
-        thread = threading.Thread(
-            target=self._generate_worker,
-            args=(description, api_key),
-            daemon=True,
-        )
+        thread = threading.Thread(target=self._generate_worker, args=(job,), daemon=True)
         thread.start()
         self.root.after(100, self._poll_result)
 
-    def _generate_worker(self, description: str, api_key: str):
+    def _generate_worker(self, job: tuple):
         """Runs in a thread: no Tk calls here."""
         try:
-            from cnc_zh_map_maker.ai_generator import DEFAULT_MODEL, generate
-            model = self.config.get("model") or DEFAULT_MODEL
-            generated = generate(description, api_key, model)
+            if job[0] == "options":
+                generated = build_map(spec_from_options(job[1]))
+            else:
+                from cnc_zh_map_maker.ai_generator import DEFAULT_MODEL, generate
+                model = self.config.get("model") or DEFAULT_MODEL
+                generated = generate(job[1], job[2], model)
             temp_dir = Path(tempfile.mkdtemp(prefix="zhmap_"))
             save_map(generated.map_file, generated.name, temp_dir)
             self._results.put(("ok", (generated, temp_dir)))
@@ -504,6 +869,8 @@ class MapMakerApp:
             return
         if kind == "ok":
             generated, temp_dir = payload
+            if self.temp_dir is not None:
+                shutil.rmtree(self.temp_dir, ignore_errors=True)    # the map before this one
             self.generated = generated
             self.current_map = generated.map_file
             self.current_map_name = generated.name
@@ -571,9 +938,15 @@ class MapMakerApp:
                 self.canvas.create_text(px, py, text=name[7:-6], fill="white",
                                         font=("Segoe UI", 8, "bold"))
 
+        self._set_info(_describe(self.generated, mf, self.current_map_name))
+
+    def _set_info(self, lines: list[str], dim: bool = False) -> None:
+        """Show lines in the info panel. A check mark is green, a cross is red."""
         self.info_text.config(state="normal")
         self.info_text.delete("1.0", "end")
-        self.info_text.insert("1.0", "\n".join(_describe(self.generated, mf, self.current_map_name)))
+        for line in lines:
+            tag = "dim" if dim else "good" if line.startswith("✓") else "bad" if line.startswith("✗") else ()
+            self.info_text.insert("end", line + "\n", tag)
         self.info_text.config(state="disabled")
 
     def _install(self):
@@ -627,47 +1000,49 @@ class MapMakerApp:
         self.root.mainloop()
 
 
+def _short_path(path: str, limit: int = 70) -> str:
+    """A path that fits in the label: the start is cut, the end stays."""
+    return path if len(path) <= limit else "…" + path[-(limit - 1):]
+
+
 def _describe(generated: Optional[GeneratedMap], mf: MapFile, name: str) -> list[str]:
-    """Lines of the info panel: what the map holds and what the checks found."""
+    """Lines of the info panel: what the map holds and what the checks found.
+
+    A line that starts with a check mark or a cross gets a colour in the panel.
+    """
     hm = mf.height_map
-    size = f"{mf.num_start_positions} players, {hm.playable_width} x {hm.playable_height} cells"
+    lines = [name, f"{mf.num_start_positions} players, {hm.playable_width} x {hm.playable_height} cells"]
     if generated is not None:
-        size += f", {generated.spec.theme}, {generated.spec.time_of_day}"
-    lines = [f"  {name}", f"  {size}", "", "  Checks (rules of the game)"]
+        lines.append(f"{generated.spec.theme}, {generated.spec.time_of_day}")
+    lines.append("")
 
     issues = generated.issues if generated is not None else []
     errors = [issue for issue in issues if issue.is_error]
     warnings = [issue for issue in issues if not issue.is_error]
     if errors:
-        lines.append(f"    ✗ {len(errors)} errors: the game may reject this map")
+        lines.append(f"✗ {len(errors)} errors: the game may reject it")
     elif warnings:
-        lines.append(f"    ✓ valid, with {len(warnings)} warnings")
+        lines.append(f"✓ valid, with {len(warnings)} warnings")
     else:
-        lines.append("    ✓ valid, no warnings")
+        lines.append("✓ valid: the game rule checks pass")
     notes = [issue.message for issue in errors + warnings]
     if generated is not None:
         notes += [f"repair: {repair}" for repair in generated.repairs]
         notes += [f"note: {note}" for note in generated.spec.notes]
-    for note in notes[:4]:
-        lines.append(f"    • {note[:100]}")
-    if len(notes) > 4:
-        lines.append(f"    • and {len(notes) - 4} more")
+    for note in notes[:3]:
+        lines.append(f"  • {note[:100]}")
+    if len(notes) > 3:
+        lines.append(f"  • and {len(notes) - 3} more")
+    lines.append(f"✓ computer player: {len(mf.waypoint_links)} links, {len(mf.polygon_triggers)} areas")
 
     counts: dict[str, int] = {}
     for obj in mf.objects:
         if not obj.is_waypoint:
             category = _categorize_object(obj.name)
             counts[category] = counts.get(category, 0) + 1
-    lines += ["", f"  Objects ({sum(counts.values())})"]
+    lines += ["", f"Objects ({sum(counts.values())})"]
     for category, count in sorted(counts.items()):
-        lines.append(f"    • {category}: {count}")
-
-    textures = [tex.name for tex in mf.blend_tiles.texture_classes]
-    lines += [
-        "",
-        f"  Textures: {', '.join(textures[:4])}",
-        f"  Computer player: {len(mf.waypoint_links)} path links, {len(mf.polygon_triggers)} areas",
-    ]
+        lines.append(f"  • {category}: {count}")
     return lines
 
 
@@ -686,7 +1061,7 @@ def _categorize_object(type_name: str) -> str:
     return "Civilian buildings and props"
 
 
-SELF_TEST_DESCRIPTION = "4 players desert with a plateau and chokepoints"
+SELF_TEST_OPTIONS = MapOptions(players=4, theme="desert", middle="plateau", chokepoints=True, village=True)
 
 
 def self_test(out_dir: Path) -> dict:
@@ -709,7 +1084,9 @@ def self_test(out_dir: Path) -> dict:
         app.root.withdraw()
         report["tk"] = str(app.root.tk.call("info", "patchlevel"))
 
-        app._generate_worker(SELF_TEST_DESCRIPTION, "")
+        app._apply_options(SELF_TEST_OPTIONS)
+        report["form"] = app._read_options() == SELF_TEST_OPTIONS
+        app._generate_worker(("options", app._read_options()))
         kind, payload = app._results.get_nowait()
         if kind != "ok":
             raise RuntimeError(payload)
@@ -725,7 +1102,7 @@ def self_test(out_dir: Path) -> dict:
         report["warnings"] = [str(issue) for issue in issues if not issue.is_error]
         report["repairs"] = list(app.generated.repairs)
         report["preview"] = saved.with_suffix(".tga").is_file()
-        report["ok"] = not report["errors"] and report["preview"]
+        report["ok"] = not report["errors"] and report["preview"] and report["form"]
     except Exception:
         report["error"] = traceback.format_exc()
     finally:

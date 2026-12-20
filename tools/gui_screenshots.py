@@ -3,7 +3,7 @@
     python tools/gui_screenshots.py <output folder>
 
 The script starts the real window with an empty config file, so no API key
-and no personal folder shows in a picture. It makes maps in keyword mode and
+and no personal folder shows in a picture. It sets options, makes maps and
 saves one PNG for each state.
 
 Linux (the look is close to Windows, where the program is used). This is how
@@ -33,7 +33,7 @@ from pathlib import Path
 
 from cnc_zh_map_maker import gui
 
-WIDTH, HEIGHT = 960, 900
+WIDTH, HEIGHT = 1040, 830
 
 
 def capture(root, path: Path) -> None:
@@ -99,35 +99,55 @@ def main() -> int:
             print(f"wrote {path}", flush=True)
         return step
 
-    def generate(description: str):
+    def options(**choices):
         def step() -> None:
-            app.desc_text.delete("1.0", "end")
-            app.desc_text.insert("1.0", description)
-            app._generate()
+            app._show_tab("options")
+            app._apply_options(gui.MapOptions(**choices))
         return step
 
-    def scroll_to_preview() -> None:
-        app.body_canvas.yview_moveto(1.0)
+    def describe(description: str):
+        def step() -> None:
+            app._show_tab("describe")
+            app.desc_text.delete("1.0", "end")
+            app.desc_text.insert("1.0", description)
+        return step
 
-    def scroll_to_top() -> None:
-        app.body_canvas.yview_moveto(0.0)
+    def generate() -> None:
+        app._generate()
+
+    def pick_three_players() -> None:
+        app._show_tab("options")
+        app.players_seg._click(3)          # what a click of a person does
 
     def set_key() -> None:
         app.api_key_var.set("sk-ant-example-key-not-real")
 
+    def small_window() -> None:
+        app._show_tab("options")
+        root.geometry("980x600+40+40")
+
     steps = [
-        shoot("01_start"),
-        generate("4 player desert map with a central plateau and oil derricks"),
-        shoot("02_generated_4p_desert_top"),
-        scroll_to_preview,
-        shoot("03_generated_4p_desert_preview"),
-        generate("2p forest chokepoints"),
-        shoot("04_generated_2p_forest_preview"),
-        generate("8p urban sprawl at night"),
-        shoot("05_generated_8p_urban_preview"),
+        shoot("01_start_options"),
+        options(players=4, theme="desert", middle="plateau", chokepoints=True, village=True),
+        generate,
+        shoot("02_options_4p_desert_plateau"),
+        options(players=2, theme="snow", time_of_day="night", layout="sides", ground="hilly",
+                middle="valley", forests=True, trees="many", seed=7),
+        generate,
+        shoot("03_options_2p_snow_valley_night"),
+        options(name="Big City", players=8, theme="urban", size="large", middle="open",
+                rocks=True, village=True, supplies=3, oil=2),
+        generate,
+        shoot("04_options_8p_urban_large"),
+        pick_three_players,
+        shoot("05_options_changed"),
+        describe("4p snow mountains with chokepoints"),
+        generate,
+        shoot("06_describe_keyword_mode"),
         set_key,
-        scroll_to_top,
-        shoot("06_ai_mode_badge"),
+        shoot("07_describe_ai_mode"),
+        small_window,
+        shoot("08_small_window"),
     ]
 
     def run_next() -> None:
