@@ -81,7 +81,10 @@ def short_cliff_flags(m):
 
 
 def no_script_lists(m):
+    # Another side holds scripts, so the engine does not load the standard ones.
+    from cnc_zh_map_maker.data_model import ScriptGroup
     m.sides.script_lists = m.sides.script_lists[:2]
+    m.sides.script_lists[0].groups.append(ScriptGroup(name="G"))
 
 
 def duplicate_player(m):
@@ -218,10 +221,17 @@ def test_builder_refuses_to_give_a_map_with_errors(monkeypatch):
 
     def sides_without_scripts():
         sides = real()
-        sides.script_lists = []
+        from cnc_zh_map_maker.data_model import ScriptGroup, ScriptList
+        sides.script_lists = [ScriptList(groups=[ScriptGroup(name="G")])]
         return sides
 
     monkeypatch.setattr(builder_module, "standard_sides", sides_without_scripts)
     with pytest.raises(MapValidationError) as caught:
         make_builder().build()
     assert any(issue.code == "skirmish-scripts" for issue in caught.value.issues)
+
+
+def test_missing_script_lists_are_only_a_warning_when_no_side_has_scripts(built_map):
+    m = MapFile.from_bytes(built_map.to_bytes(compress=True))
+    m.sides.script_lists = []
+    assert "skirmish-scripts" not in codes(m, errors_only=True)
