@@ -79,6 +79,10 @@ jobs:
         run: |
           dir dist\ZH-Map-Maker.exe
 
+      # No release of an exe that cannot start and make a valid map.
+      - name: Self test of the exe
+        run: python tools/exe_self_test.py dist/ZH-Map-Maker.exe
+
       - name: Upload exe artifact
         uses: actions/upload-artifact@v4
         with:
@@ -112,7 +116,7 @@ jobs:
             3. Describe your map (e.g. "4-player desert with mountains and oil derricks")
             4. Click **Generate Map** → preview → **Install to Game**
 
-            Works without an API key too (basic offline mode).
+            Works without an API key too: the app then reads keywords in the description (players, theme, plateau, chokepoints, forest, village, oil).
           files: dist/ZH-Map-Maker.exe
           draft: false
           prerelease: false

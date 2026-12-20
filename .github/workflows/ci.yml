@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The library needs only the standard library. Python 3.9 runs it
+          # without the anthropic SDK; the tests of the AI mode are skipped.
+          - { os: ubuntu-latest, python: "3.9", extras: "" }
+          - { os: ubuntu-latest, python: "3.12", extras: "anthropic" }
+          - { os: windows-latest, python: "3.12", extras: "anthropic" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest ${{ matrix.extras }}
+          python -m pip install --no-deps -e .
+
+      - name: Tests
+        run: python -m pytest tests/ -q
+
+  corpus:
+    name: Real maps (round trip and validator)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 406 maps that the community plays. A fixed commit keeps the check the
+      # same from run to run.
+      - name: Download the real maps
+        uses: actions/checkout@v4
+        with:
+          repository: TheSuperHackers/GeneralsRankedMaps
+          ref: 794ca94a3fbc148c0a00ba4670480a03885d45a9
+          path: maps/corpus
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          python -m pip install --no-deps -e .
+
+      - name: Read, write and check every real map
+        run: python -m pytest tests/test_corpus.py -q
+
+  exe:
+    name: Windows exe (build and self test)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller anthropic
+          python -m pip install --no-deps .
+
+      - name: Build exe
+        run: python build_exe.py
+
+      # The exe starts, makes its window, makes a map and checks it.
+      - name: Self test of the exe
+        run: python tools/exe_self_test.py dist/ZH-Map-Maker.exe
+
+      - name: Upload exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZH-Map-Maker
+          path: dist/ZH-Map-Maker.exe
