@@ -112,11 +112,10 @@ jobs:
 
             ### Quick Start
             1. Download and run `ZH-Map-Maker.exe`
-            2. Enter your [Anthropic API key](https://console.anthropic.com/settings/keys) (saved for next time)
-            3. Describe your map (e.g. "4-player desert with mountains and oil derricks")
-            4. Click **Generate Map** → preview → **Install to Game**
+            2. Choose the options: players, theme, size, terrain, supplies
+            3. Click **Generate Map** → preview → **Install to Game**
 
-            Works without an API key too: the app then reads keywords in the description (players, theme, plateau, chokepoints, forest, village, oil).
+            The options need no AI and no network. The **Describe in words** tab is an extra: with an [Anthropic API key](https://console.anthropic.com/settings/keys) Claude designs the map from your text; without a key the app reads keywords in the text.
           files: dist/ZH-Map-Maker.exe
           draft: false
           prerelease: false
