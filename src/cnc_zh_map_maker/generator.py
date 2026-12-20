@@ -25,7 +25,7 @@ from cnc_zh_map_maker.builder import (
     TerrainPreset,
     safe_map_name,
 )
-from cnc_zh_map_maker.data_model import TimeOfDay, Weather
+from cnc_zh_map_maker.data_model import MAP_XY_FACTOR, TimeOfDay, Weather
 from cnc_zh_map_maker.map_file import MapFile
 from cnc_zh_map_maker.validate import Issue, validate_map
 
@@ -51,6 +51,11 @@ SIZE_WORDS = {"small": 0.8, "medium": 1.0, "auto": 1.0, "large": 1.3}
 
 # What a repair run may do to make all bases reachable.
 _REPAIR_CODES = {"reach-start", "reach-supply", "start-cliff"}
+# The steepest ramp of a repair, in world units for each cell. A cell is a
+# cliff from 9.8 units between its corners: that is 6.5 for a diagonal ramp.
+# The soft edge of the flat ground of a base makes a ramp up to 1.3 times
+# as steep where they meet.
+_REPAIR_SLOPE = 4.0
 
 
 @dataclass
@@ -359,16 +364,41 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
 
     forests: list[tuple[float, float, float, float]] = []
     rock_fields: list[tuple[float, float, float, float]] = []
-    villages: list[tuple[float, float, float, int]] = []
+    # Buildings are given once, for the first player. ``place`` repeats them
+    # for the other players. A village is its centre and its buildings as
+    # (direction, distance, name, facing).
+    villages: list[tuple[float, float, list[tuple[float, float, str, float]]]] = []
     tech: list[tuple[str, float, float]] = []
     extra_supplies: list[tuple[float, float]] = []
     # Where no building may stand: the walls, and the ways through them.
     rims: list[tuple[float, float, float, float]] = []            # centre, inner and outer radius
     lines: list[tuple[float, float, float, float, float]] = []    # start, end, half width
 
-    for feature in spec.features:
+    for index, feature in enumerate(spec.features):
         fx, fy = feature.x * width, feature.y * height
         radius = feature.radius * scale
+        if feature.type == "village":
+            plan = random.Random(spec.seed * 1009 + index)
+            count = feature.count
+            if math.hypot(fx - cx, fy - cy) < 1.0:
+                # A village in the middle is one village for all players.
+                count = max(1, round(count / symmetry_order(spec)))
+            villages.append((fx, fy, [
+                (
+                    2.0 * math.pi * i / count + plan.uniform(-0.3, 0.3),
+                    plan.uniform(0.3, 0.9) * radius,
+                    plan.choice(_VILLAGE),
+                    plan.choice((0.0, 90.0, 180.0, 270.0)),
+                )
+                for i in range(count)
+            ]))
+            continue
+        if feature.type == "tech":
+            tech.append((feature.kind, fx, fy))
+            continue
+        if feature.type == "supply":
+            extra_supplies.append((fx, fy))
+            continue
         for px, py in _rotations(spec, fx, fy):
             if feature.type == "hill" and height_factor:
                 top = feature.height * height_factor
@@ -406,12 +436,6 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
                 forests.append((px, py, radius, feature.density))
             elif feature.type == "rocks":
                 rock_fields.append((px, py, radius, feature.density))
-            elif feature.type == "village":
-                villages.append((px, py, radius, feature.count))
-            elif feature.type == "tech":
-                tech.append((feature.kind, px, py))
-            elif feature.type == "supply":
-                extra_supplies.append((px, py))
         if feature.type == "ridge" and height_factor:
             x2, y2 = feature.x2 * width, feature.y2 * height
             for px, py, qx, qy in _line_rotations(spec, fx, fy, x2, y2):
@@ -442,6 +466,25 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
     builder.add_skirmish_players(spec.players, starts)
     used: list[tuple[float, float, float]] = [(x, y, builder.base_radius) for x, y in starts]
     docks: list[tuple[float, float]] = []
+    # A fair map: a building for one player has a copy for every other player,
+    # at the same place of their part of the map. A turn around the map centre
+    # by one step takes each player to the next one that is a copy.
+    order = symmetry_order(spec)
+
+    def copies(x: float, y: float) -> list[tuple[float, float, float]]:
+        """A place and its copies for the other players, each with its turn in degrees."""
+        points: list[tuple[float, float, float]] = []
+        for i in range(order):
+            angle = 2.0 * math.pi * i / order
+            dx, dy = x - cx, y - cy
+            px = cx + dx * math.cos(angle) - dy * math.sin(angle)
+            py = cy + dx * math.sin(angle) + dy * math.cos(angle)
+            if not any(math.hypot(px - qx, py - qy) < 1.0 for qx, qy, _ in points):
+                points.append((px, py, math.degrees(angle)))
+        return points
+
+    def inside(x: float, y: float, margin: float) -> bool:
+        return margin <= x <= width - margin and margin <= y <= height - margin
 
     def off_the_walls(x: float, y: float, room: float) -> bool:
         if any(inner - room - 2.0 < math.hypot(x - ox, y - oy) < outer + room + 2.0 for ox, oy, inner, outer in rims):
@@ -449,16 +492,28 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
         return all(_line_distance(x, y, ax, ay, bx, by) >= half + room + 1.0 for ax, ay, bx, by, half in lines)
 
     def is_free(x: float, y: float, room: float) -> bool:
-        if any(math.hypot(x - ox, y - oy) < room + other + 3.0 for ox, oy, other in used):
-            return False
-        return off_the_walls(x, y, room)
+        """Is the place free for every player? The copies must not touch each other."""
+        points = copies(x, y)
+        for i, (px, py, _) in enumerate(points):
+            if not inside(px, py, room + 4.0) or not off_the_walls(px, py, room):
+                return False
+            if any(math.hypot(px - ox, py - oy) < room + other + 3.0 for ox, oy, other in used):
+                return False
+            if any(math.hypot(px - qx, py - qy) < 2.0 * room + 3.0 for qx, qy, _ in points[i + 1:]):
+                return False
+        return True
 
-    def place(name: str, x: float, y: float, angle: float, room: float, turn: float = 0.0) -> None:
-        """Put a building on flat ground. Move it if another one is in the way."""
+    def place(
+        name: str, x: float, y: float, angle: float, room: float, turn: float = 0.0, needed: bool = True,
+    ) -> tuple[float, float] | None:
+        """Put a building on flat ground, with a copy for every other player.
+
+        If something is in the way, the building moves; ``turn`` is the
+        direction of the first try. A building that is not ``needed`` is left
+        out when no place is free. Returns the place of the first building.
+        """
         x, y = _keep_inside(x, y, width, height, room + 4.0)
         if not is_free(x, y, room):
-            # Look around the wanted place, in rings. ``turn`` is the direction
-            # of the first try, so that each player gets the same result.
             for ring in range(1, 9):
                 tries = [
                     _keep_inside(
@@ -472,11 +527,17 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
                 if free:
                     x, y = free[0]
                     break
-        builder.flatten((x, y), room, blend=5.0)
-        builder.add_object(name, (x, y), angle=angle)
-        used.append((x, y, room))
-        if name == "SupplyDock":
-            docks.append((x, y))
+            else:
+                if not needed:
+                    return None
+        for px, py, spin in copies(x, y):
+            px, py = _keep_inside(px, py, width, height, room + 4.0)
+            builder.flatten((px, py), room, blend=5.0)
+            builder.add_object(name, (px, py), angle=angle + spin)
+            used.append((px, py, room))
+            if name == "SupplyDock":
+                docks.append((px, py))
+        return x, y
 
     # Distances come from real maps: the first supply dock is about 400 world
     # units from the start, the second one about 900, an oil derrick 500 to 750.
@@ -484,12 +545,12 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
         math.hypot(ax - bx, ay - by)
         for i, (ax, ay) in enumerate(starts) for bx, by in starts[i + 1:]
     )
-    for sx, sy in starts:
+    # The first players are placed; the others are their copies.
+    for sx, sy in starts[:max(1, spec.players // order)]:
         to_centre = math.atan2(cy - sy, cx - sx)
         ux, uy = math.cos(to_centre), math.sin(to_centre)      # to the map centre
         px, py = -uy, ux                                        # to the side
-        # Use the side of the base with more room to the map edge. Equal room
-        # gives the same side for every player, so that the map stays fair.
+        # Use the side of the base with more room to the map edge.
         left = _room(sx + px * 30, sy + py * 30, width, height)
         right = _room(sx - px * 30, sy - py * 30, width, height)
         side = -1.0 if right > left + 1.0 else 1.0
@@ -498,8 +559,7 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
         def at(along: float, across: float) -> tuple[float, float]:
             return sx + ux * along + px * side * across, sy + uy * along + py * side * across
 
-        place("SupplyDock", *at(15.0, 33.0), facing, 9.0, to_centre)
-        dock_x, dock_y = used[-1][0], used[-1][1]
+        dock_x, dock_y = place("SupplyDock", *at(15.0, 33.0), facing, 9.0, to_centre) or at(15.0, 33.0)
 
         def by_dock(along: float, across: float) -> tuple[float, float]:
             x = dock_x + ux * along + px * side * across
@@ -510,9 +570,13 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
             # Supply piles behind the dock, away from the command center. If
             # the map edge or a wall is there, they go in front of the dock.
             for pile_x, pile_y in (by_dock((k - 1) * 9.0, 12.0 + 2.0 * (k % 2)), by_dock((k - 1) * 12.0, -12.0)):
-                if math.hypot(pile_x - dock_x, pile_y - dock_y) >= 9.0 and off_the_walls(pile_x, pile_y, 2.0):
-                    builder.add_supply_pile((pile_x, pile_y), angle=rng.uniform(0, 360))
-                    used.append((pile_x, pile_y, 2.0))
+                piles = copies(pile_x, pile_y)
+                if math.hypot(pile_x - dock_x, pile_y - dock_y) >= 9.0 and all(
+                    inside(x, y, 5.0) and off_the_walls(x, y, 2.0) for x, y, _ in piles
+                ):
+                    for x, y, _ in piles:
+                        builder.add_supply_pile((x, y), angle=rng.uniform(0, 360))
+                        used.append((x, y, 2.0))
                     break
         for k in range(spec.oil_per_player):
             place("TechOilDerrick", *(at(28.0, -30.0) if k == 0 else at(50.0, -12.0)), -45.0, 5.0, to_centre)
@@ -532,13 +596,13 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
     if spec.center_tech and not any(math.hypot(x - cx, y - cy) < 12 for _, x, y in tech):
         place("TechOilDerrick" if spec.players == 2 else "TechArtilleryPlatform", cx, cy, 0.0, 6.0)
 
-    for x, y, radius, count in villages:
-        for i in range(count):
-            angle = 2.0 * math.pi * i / count + rng.uniform(-0.3, 0.3)
-            dist = rng.uniform(0.3, 0.9) * radius
-            bx, by = x + math.cos(angle) * dist, y + math.sin(angle) * dist
-            if all(math.hypot(bx - ux, by - uy) > room + 8 for ux, uy, room in used):
-                place(rng.choice(_VILLAGE), bx, by, rng.choice((0.0, 90.0, 180.0, 270.0)), 4.0)
+    # One building of each village in turn: when room is short, each village
+    # loses the same building.
+    for number in range(max((len(plan) for _, _, plan in villages), default=0)):
+        for x, y, plan in villages:
+            if number < len(plan):
+                angle, dist, name, facing = plan[number]
+                place(name, x + math.cos(angle) * dist, y + math.sin(angle) * dist, facing, 4.0, needed=False)
 
     # Plants and rocks. The builder keeps them out of the bases.
     def clear_of_buildings(x: float, y: float) -> bool:
@@ -577,6 +641,8 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
         # Cut a way from every base to the centre, and from every supply dock
         # to the base next to it, through whatever is there. The bases get
         # their flat ground first: a ramp must end at the height of the base.
+        # A ramp that is too steep is a cliff too, so each one has a limit:
+        # the ground at its far end moves up or down to the ramp.
         flat = builder.base_radius
 
         def base_edge(sx: float, sy: float, x: float, y: float) -> tuple[float, float] | None:
@@ -591,16 +657,49 @@ def _make_builder(spec: MapSpec, repair_level: int = 0) -> MapBuilder:
         for sx, sy in starts:
             edge = base_edge(sx, sy, cx, cy)
             if edge:
-                builder.add_ramp(edge, (cx, cy), width=7.0)
+                builder.add_ramp((cx, cy), edge, width=7.0, max_slope=_REPAIR_SLOPE)
         for x, y in docks:
             sx, sy = min(starts, key=lambda start: math.hypot(start[0] - x, start[1] - y))
             edge = base_edge(sx, sy, x, y)
             if edge:
-                builder.add_ramp((x, y), edge, width=6.0)
+                builder.add_ramp((x, y), edge, width=6.0, max_slope=_REPAIR_SLOPE)
     return builder
 
 
 _VILLAGE = ("GrassHut03", "Tent", "QuonsetHut01", "Shack", "BarnShed", "CivilianBunker01")
+
+
+def unfair_buildings(generated: GeneratedMap) -> list[str]:
+    """The buildings that the next player does not have at the same place.
+
+    A fair map gives an empty list: a turn around the map centre, from one
+    player to the next, puts every building on a building of the same kind.
+    Plants and rocks do not count. A map that is not mirrored has no copies
+    to compare, so its list is empty too.
+    """
+    spec = generated.spec
+    order = symmetry_order(spec)
+    if order < 2:
+        return []
+    width, height = map_size(spec)
+    cx, cy = width * MAP_XY_FACTOR / 2.0, height * MAP_XY_FACTOR / 2.0
+    theme = THEMES[spec.theme].value
+    plants = {*theme.trees, *theme.bushes, *theme.rocks}
+    buildings = [
+        (obj.name, obj.x, obj.y)
+        for obj in generated.map_file.objects
+        if not obj.is_waypoint and obj.name not in plants
+    ]
+    cos, sin = math.cos(2.0 * math.pi / order), math.sin(2.0 * math.pi / order)
+    problems: list[str] = []
+    for name, x, y in buildings:
+        tx = cx + (x - cx) * cos - (y - cy) * sin
+        ty = cy + (x - cx) * sin + (y - cy) * cos
+        if not any(other == name and abs(ox - tx) <= 2.0 and abs(oy - ty) <= 2.0 for other, ox, oy in buildings):
+            problems.append(
+                f"{name} at ({x / MAP_XY_FACTOR:.0f}, {y / MAP_XY_FACTOR:.0f}) has no copy for the next player"
+            )
+    return problems
 
 
 def _line_distance(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
@@ -619,69 +718,95 @@ def _keep_inside(x: float, y: float, width: int, height: int, margin: float) -> 
     return min(max(x, margin), width - margin), min(max(y, margin), height - margin)
 
 
-# ── Specs from keywords ────────────────────────────────────────────────────
+# ── Specs from choices ─────────────────────────────────────────────────────
 
-_NAME_STOP_WORDS = {"a", "an", "and", "at", "for", "in", "of", "on", "or", "the", "to", "with", "+", "&"}
-_NUMBER_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+SIZES = ("small", "medium", "large")
+GROUNDS = {"flat": 0.1, "rolling": 0.4, "hilly": 0.8}                  # roughness
+MIDDLES = ("open", "hill", "plateau", "valley")
+TREE_AMOUNTS = {"none": 0.0, "few": 0.2, "some": 0.4, "many": 0.9}
 
-def spec_from_text(description: str) -> MapSpec:
-    """A spec from keywords in a description. Used when no AI key is set."""
-    text = description.lower()
+
+@dataclass
+class MapOptions:
+    """The choices of a person: the form of the GUI and the options of the CLI.
+
+    There are no coordinates here. ``spec_from_options`` puts each feature in
+    a place that is fair for every player.
+    """
+
+    name: str = ""                  # empty: a name from the choices
+    players: int = 2                # 2..8
+    theme: str = "grass"            # a key of THEMES
+    time_of_day: str = "afternoon"  # a key of TIMES
+    size: str = "medium"            # small, medium, large: for the number of players
+    layout: str = "auto"            # where the bases are: auto, corners, sides, circle
+    ground: str = "rolling"         # flat, rolling, hilly
+    middle: str = "hill"            # the centre of the map: open, hill, plateau, valley
+    chokepoints: bool = False       # a wall with a gap between each two bases
+    forests: bool = False           # woods between the bases
+    rocks: bool = False             # rock fields between the bases
+    village: bool = False           # civilian buildings that infantry can enter
+    trees: str = "some"             # loose trees: none, few, some, many
+    supplies: int = 2               # supply docks for each player: 1..3
+    oil: int = 1                    # oil derricks for each player: 0..2
+    center_tech: bool = True        # a tech building in the middle
+    seed: int = 1                   # other seed: other small details
+
+    @classmethod
+    def from_dict(cls, data: object) -> "MapOptions":
+        """Read choices from plain data. A bad value gives the default."""
+        options = cls()
+        if not isinstance(data, dict):
+            return options
+
+        def choice(key: str, allowed) -> str:
+            value = str(data.get(key) or "").lower()
+            return value if value in allowed else getattr(options, key)
+
+        options.name = str(data.get("name") or "")[:60]
+        options.players = _int(data.get("players"), 2, 2, 8)
+        options.theme = choice("theme", THEMES)
+        options.time_of_day = choice("time_of_day", TIMES)
+        options.size = choice("size", SIZES)
+        options.layout = choice("layout", LAYOUTS)
+        options.ground = choice("ground", GROUNDS)
+        options.middle = choice("middle", MIDDLES)
+        options.trees = choice("trees", TREE_AMOUNTS)
+        for key in ("chokepoints", "forests", "rocks", "village", "center_tech"):
+            setattr(options, key, bool(data.get(key, getattr(options, key))))
+        options.supplies = _int(data.get("supplies"), 2, 1, 3)
+        options.oil = _int(data.get("oil"), 1, 0, 2)
+        options.seed = _int(data.get("seed"), 1, 0, 2**31 - 1)
+        return options
+
+    def to_dict(self) -> dict:
+        return dict(vars(self))
+
+
+def auto_name(options: MapOptions) -> str:
+    """A map name from the choices, such as "Desert Plateau 4P"."""
+    feature = "Pass" if options.chokepoints else {
+        "open": "Plains", "hill": "Hill", "plateau": "Plateau", "valley": "Valley",
+    }.get(options.middle, "Hill")
+    return f"{options.theme.capitalize()} {feature} {options.players}P"
+
+
+def spec_from_options(options: MapOptions) -> MapSpec:
+    """The spec for the choices of a person. Needs no AI."""
+    options = MapOptions.from_dict(options.to_dict())      # bad values become defaults
     spec = MapSpec()
-    words = description.split()[:4]
-    while words and words[-1].lower().strip(",.") in _NAME_STOP_WORDS:
-        words.pop()
-    spec.name = safe_map_name(" ".join(word.capitalize() for word in words) or "Generated Map")
-
-    # "2v2" and "3 vs 3" give the sum. "4p", "4 player" and "four players" give 4.
-    versus = re.search(r"\b([1-4])\s*(?:v|vs|x)\.?\s*([1-4])\b", text)
-    counted = re.search(r"\b([2-8])\s*-?\s*(?:p|players?)\b", text)
-    worded = re.search(r"\b(" + "|".join(_NUMBER_WORDS) + r")[\s-]*players?\b", text)
-    if versus:
-        spec.players = min(8, max(2, int(versus.group(1)) + int(versus.group(2))))
-    elif counted:
-        spec.players = int(counted.group(1))
-    elif worded:
-        spec.players = _NUMBER_WORDS[worded.group(1)]
-
-    themes = [
-        ("snow", ("snow", "ice", "winter", "frozen", "arctic", "tundra")),
-        ("desert", ("desert", "dune", "arid", "dry", "oasis", "sahara")),
-        ("sand", ("beach", "sand", "coast")),
-        ("urban", ("urban", "city", "town", "street", "industrial")),
-        ("rock", ("rock", "canyon", "mountain", "stone", "volcan")),
-        ("mud", ("mud", "swamp", "marsh")),
-        ("dirt", ("dirt", "wasteland", "barren")),
-        ("grass", ("grass", "forest", "green", "jungle", "meadow", "valley", "wood")),
-    ]
-    for theme, words in themes:
-        if any(word in text for word in words):
-            spec.theme = theme
-            break
-    for name in TIMES:
-        if name in text or (name == "night" and "dark" in text) or (name == "evening" and ("dusk" in text or "sunset" in text)):
-            spec.time_of_day = name
-            break
-
-    if any(word in text for word in ("huge", "large", "big")):
-        spec.size = scaled_size(spec.players, SIZE_WORDS["large"])
-    elif any(word in text for word in ("tiny", "small")):
-        spec.size = scaled_size(spec.players, SIZE_WORDS["small"])
-    else:
-        spec.size = scaled_size(spec.players, 1.0)
-
-    if any(word in text for word in ("flat", "open", "plain")):
-        spec.roughness = 0.1
-    if any(word in text for word in ("hill", "rolling", "mountain", "rough")):
-        spec.roughness = 0.8
-    if any(word in text for word in ("forest", "jungle", "wood", "trees")):
-        spec.trees = 0.9
-    elif any(word in text for word in ("desert", "barren", "open")):
-        spec.trees = 0.2
-    if "rich" in text or "money" in text:
-        spec.supplies_per_player = 3
-    if "oil" in text:
-        spec.oil_per_player = 2
+    spec.name = safe_map_name(options.name.strip() or auto_name(options))
+    spec.players = options.players
+    spec.theme = options.theme
+    spec.time_of_day = options.time_of_day
+    spec.layout = options.layout
+    spec.size = scaled_size(spec.players, SIZE_WORDS[options.size])
+    spec.roughness = GROUNDS[options.ground]
+    spec.trees = TREE_AMOUNTS[options.trees]
+    spec.supplies_per_player = options.supplies
+    spec.oil_per_player = options.oil
+    spec.center_tech = options.center_tech
+    spec.seed = options.seed
 
     # A feature is given once and repeated for each player. "Between" is the
     # direction half-way between two bases; "front" is the way to a base.
@@ -691,13 +816,17 @@ def spec_from_text(description: str) -> MapSpec:
     def toward(angle: float, reach: float) -> tuple[float, float]:
         return 0.5 + math.cos(angle) * reach, 0.5 + math.sin(angle) * reach
 
-    plateau = any(word in text for word in ("plateau", "mesa", "high ground"))
+    plateau = options.middle == "plateau"
     if plateau:
         spec.features.append(Feature("plateau", x=0.5, y=0.5, radius=0.14, height=18.0, ramps=spec.players))
-        spec.center_tech = True
-    elif any(word in text for word in ("hill", "mountain", "ridge")):
-        spec.features.append(Feature("hill", x=0.5, y=0.5, radius=0.2, height=16.0))
-    if any(word in text for word in ("chokepoint", "choke", "canyon", "pass", "ridge", "wall")):
+    elif options.middle == "hill":
+        high = options.ground == "hilly"
+        spec.features.append(
+            Feature("hill", x=0.5, y=0.5, radius=0.2 if high else 0.16, height=16.0 if high else 10.0)
+        )
+    elif options.middle == "valley":
+        spec.features.append(Feature("valley", x=0.5, y=0.5, radius=0.22, height=8.0))
+    if options.chokepoints:
         # A wall from the middle to the map edge between two bases. The gap
         # in the wall and the open middle are the ways through.
         # With a plateau, the wall starts at its side.
@@ -705,20 +834,103 @@ def spec_from_text(description: str) -> MapSpec:
         (x1, y1), (x2, y2) = toward(between, 0.155 if plateau else 0.13), toward(between, edge)
         x2, y2 = min(max(x2, 0.0), 1.0), min(max(y2, 0.0), 1.0)
         spec.features.append(Feature("ridge", x=x1, y=y1, x2=x2, y2=y2, height=18.0, width=0.018))
-    if any(word in text for word in ("valley", "crater", "basin")):
-        spec.features.append(Feature("valley", x=0.5, y=0.5, radius=0.22, height=8.0))
-    if any(word in text for word in ("village", "town", "city", "urban", "building")):
+    if options.village:
         # In the middle of the map, or below the plateau on the way to a base.
         x, y = toward(front + math.pi / spec.players / 2.0, 0.27) if plateau else toward(front, 0.12)
         spec.features.append(Feature("village", x=x, y=y, radius=0.08, count=5))
-    if any(word in text for word in ("rock", "boulder", "canyon")):
+    if options.rocks:
         x, y = toward(between, 0.26)
         spec.features.append(Feature("rocks", x=x, y=y, radius=0.07, density=0.7))
-    if any(word in text for word in ("forest", "jungle", "wood")):
+    if options.forests:
         x, y = toward(between, 0.3)
         spec.features.append(Feature("forest", x=x, y=y, radius=0.12, density=0.8))
         x, y = toward(front + math.pi / spec.players / 2.0, 0.2)
         spec.features.append(Feature("forest", x=x, y=y, radius=0.08, density=0.7))
-    if not spec.features:
-        spec.features.append(Feature("hill", x=0.5, y=0.5, radius=0.16, height=10.0))
     return spec
+
+
+# ── Choices from keywords ──────────────────────────────────────────────────
+
+_NAME_STOP_WORDS = {"a", "an", "and", "at", "for", "in", "of", "on", "or", "the", "to", "with", "+", "&"}
+_NUMBER_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+_THEME_WORDS = [
+    ("snow", ("snow", "ice", "winter", "frozen", "arctic", "tundra")),
+    ("desert", ("desert", "dune", "arid", "dry", "oasis", "sahara")),
+    ("sand", ("beach", "sand", "coast")),
+    ("urban", ("urban", "city", "town", "street", "industrial")),
+    ("rock", ("rock", "canyon", "mountain", "stone", "volcan")),
+    ("mud", ("mud", "swamp", "marsh")),
+    ("dirt", ("dirt", "wasteland", "barren")),
+    ("grass", ("grass", "forest", "green", "jungle", "meadow", "valley", "wood")),
+]
+
+
+def options_from_text(description: str) -> MapOptions:
+    """The choices that the keywords of a description name."""
+    text = description.lower()
+    options = MapOptions()
+
+    def has(*words: str) -> bool:
+        return any(word in text for word in words)
+
+    words = description.split()[:4]
+    while words and words[-1].lower().strip(",.") in _NAME_STOP_WORDS:
+        words.pop()
+    options.name = " ".join(word.capitalize() for word in words) or "Generated Map"
+
+    # "2v2" and "3 vs 3" give the sum. "4p", "4 player" and "four players" give 4.
+    versus = re.search(r"\b([1-4])\s*(?:v|vs|x)\.?\s*([1-4])\b", text)
+    counted = re.search(r"\b([2-8])\s*-?\s*(?:p|players?)\b", text)
+    worded = re.search(r"\b(" + "|".join(_NUMBER_WORDS) + r")[\s-]*players?\b", text)
+    if versus:
+        options.players = min(8, max(2, int(versus.group(1)) + int(versus.group(2))))
+    elif counted:
+        options.players = int(counted.group(1))
+    elif worded:
+        options.players = _NUMBER_WORDS[worded.group(1)]
+
+    for theme, theme_words in _THEME_WORDS:
+        if has(*theme_words):
+            options.theme = theme
+            break
+    for name in TIMES:
+        if name in text or (name == "night" and "dark" in text) or (name == "evening" and has("dusk", "sunset")):
+            options.time_of_day = name
+            break
+
+    if has("huge", "large", "big"):
+        options.size = "large"
+    elif has("tiny", "small"):
+        options.size = "small"
+
+    if has("flat", "open", "plain"):
+        options.ground = "flat"
+    if has("hill", "rolling", "mountain", "rough"):
+        options.ground = "hilly"
+    if has("forest", "jungle", "wood", "trees"):
+        options.trees = "many"
+    elif has("desert", "barren", "open"):
+        options.trees = "few"
+    if has("rich", "money"):
+        options.supplies = 3
+    if has("oil"):
+        options.oil = 2
+
+    options.chokepoints = has("chokepoint", "choke", "canyon", "pass", "ridge", "wall")
+    options.village = has("village", "town", "city", "urban", "building")
+    options.rocks = has("rock", "boulder", "canyon")
+    options.forests = has("forest", "jungle", "wood")
+    if has("plateau", "mesa", "high ground"):
+        options.middle = "plateau"
+    elif has("hill", "mountain", "ridge"):
+        options.middle = "hill"
+    elif has("valley", "crater", "basin"):
+        options.middle = "valley"
+    elif options.chokepoints or options.village or options.rocks or options.forests:
+        options.middle = "open"
+    return options
+
+
+def spec_from_text(description: str) -> MapSpec:
+    """A spec from keywords in a description. Used when no AI key is set."""
+    return spec_from_options(options_from_text(description))

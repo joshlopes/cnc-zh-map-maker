@@ -16,7 +16,7 @@ import json
 import sys
 from pathlib import Path
 
-from cnc_zh_map_maker import refpack
+from cnc_zh_map_maker import generator, refpack
 from cnc_zh_map_maker.datachunk import ChunkReader, MapFormatError
 from cnc_zh_map_maker.map_file import MapFile
 from cnc_zh_map_maker.refpack import CompressionError
@@ -40,20 +40,39 @@ def main(argv: list[str] | None = None) -> int:
     roundtrip = sub.add_parser("roundtrip", help="read, write and compare byte for byte")
     roundtrip.add_argument("paths", nargs="+", help="map files or folders")
 
-    create = sub.add_parser("create", help="generate a new skirmish map")
-    create.add_argument("name")
-    create.add_argument("--describe", metavar="TEXT", help="describe the map in words")
-    create.add_argument("--spec", metavar="FILE", help="read a map spec from a JSON file")
-    create.add_argument("--api-key", default="", help="Anthropic API key: Claude reads --describe")
-    create.add_argument("--players", type=int, help="2 to 8")
-    create.add_argument("--theme", "--terrain", dest="theme", help="desert, grass, snow, dirt, urban, sand, rock, mud")
-    create.add_argument("--size", help="small, medium, large, WIDTHxHEIGHT in cells, or a preset name")
-    create.add_argument("--time", dest="time_of_day", help="morning, afternoon, evening, night")
-    create.add_argument("--layout", help="auto, corners, sides, circle")
-    create.add_argument("--seed", type=int)
-    create.add_argument("--output", "-o", default=".", help="folder that gets <name>/<name>.map")
-    create.add_argument("--compress", action="store_true", help="write a RefPack compressed file")
-    create.add_argument("--print-spec", action="store_true", help="print the map spec as JSON")
+    create = sub.add_parser(
+        "create",
+        help="generate a new skirmish map",
+        description="Generate a skirmish map from options. The options need no AI. "
+        "Without an option, a map has 2 players, grass, rolling ground and a hill in the middle.",
+    )
+    create.add_argument("name", nargs="?", default="", help='without a name, the options give one, such as "Desert Plateau 4P"')
+    basics = create.add_argument_group("the map")
+    basics.add_argument("--players", type=int, choices=range(2, 9), metavar="2..8")
+    basics.add_argument("--theme", "--terrain", dest="theme", type=str.lower, choices=sorted(generator.THEMES))
+    basics.add_argument("--size", help="small, medium, large, WIDTHxHEIGHT in cells, or a preset name")
+    basics.add_argument("--time", dest="time_of_day", type=str.lower, choices=list(generator.TIMES))
+    basics.add_argument("--layout", type=str.lower, choices=generator.LAYOUTS, help="where the bases are")
+    basics.add_argument("--seed", type=int, help="another seed changes the small details")
+    features = create.add_argument_group("terrain and objects")
+    features.add_argument("--ground", type=str.lower, choices=list(generator.GROUNDS))
+    features.add_argument("--middle", type=str.lower, choices=generator.MIDDLES, help="the centre of the map")
+    features.add_argument("--chokepoints", action="store_true", help="a wall with a gap between each two bases")
+    features.add_argument("--forests", action="store_true", help="woods between the bases")
+    features.add_argument("--rocks", action="store_true", help="rock fields between the bases")
+    features.add_argument("--village", action="store_true", help="civilian buildings that infantry can enter")
+    features.add_argument("--trees", type=str.lower, choices=list(generator.TREE_AMOUNTS), help="loose trees")
+    features.add_argument("--supplies", type=int, choices=(1, 2, 3), help="supply docks for each player")
+    features.add_argument("--oil", type=int, choices=(0, 1, 2), help="oil derricks for each player")
+    features.add_argument("--no-center-tech", action="store_true", help="no tech building in the middle")
+    sources = create.add_argument_group("other ways to say what the map is")
+    sources.add_argument("--describe", metavar="TEXT", help="keywords in a text set the options; other options win")
+    sources.add_argument("--api-key", default="", help="Anthropic API key: Claude reads --describe")
+    sources.add_argument("--spec", metavar="FILE", help="read a full map spec from a JSON file")
+    output = create.add_argument_group("output")
+    output.add_argument("--output", "-o", default=".", help="folder that gets <name>/<name>.map")
+    output.add_argument("--compress", action="store_true", help="write a RefPack compressed file")
+    output.add_argument("--print-spec", action="store_true", help="print the map spec as JSON")
 
     preview = sub.add_parser("preview", help="write a picture of a map")
     preview.add_argument("map_file")
@@ -163,41 +182,73 @@ def cmd_roundtrip(args: argparse.Namespace) -> int:
     return 1 if different else 0
 
 
+# Options of "create" that place features. They need the options path.
+_FEATURE_FLAGS = (
+    "ground", "middle", "chokepoints", "forests", "rocks", "village", "trees", "supplies", "oil", "no_center_tech",
+)
+
+
 def cmd_create(args: argparse.Namespace) -> int:
     from cnc_zh_map_maker.builder import safe_map_name, save_map
-    from cnc_zh_map_maker.generator import MapSpec, build_map, spec_from_text
+    from cnc_zh_map_maker.generator import MapOptions, MapSpec, build_map, options_from_text, spec_from_options
 
-    if args.spec:
-        data = json.loads(Path(args.spec).read_text(encoding="utf-8"))
-    elif args.describe and args.api_key:
-        from cnc_zh_map_maker.ai_generator import MapGenerationError, spec_from_description
-        try:
-            data = spec_from_description(args.describe, args.api_key).to_dict()
-        except MapGenerationError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-    elif args.describe:
-        data = spec_from_text(args.describe).to_dict()
-    else:
-        data = {}
-
-    # Options on the command line win over the description and the spec file.
-    data["name"] = args.name
-    for key in ("players", "theme", "time_of_day", "layout", "seed"):
-        value = getattr(args, key)
-        if value is not None:
-            data[key] = value
+    size_word, size_value = None, None
     if args.size:
-        if "x" in args.size.lower() and args.size.lower().replace("x", "").isdigit():
-            width, height = args.size.lower().split("x")
-            data["size"] = [int(width), int(height)]
+        text = args.size.lower()
+        if text in generator.SIZE_WORDS:
+            size_word = "medium" if text == "auto" else text
+        elif "x" in text and text.replace("x", "").isdigit():
+            width, height = text.split("x")
+            size_value = [int(width), int(height)]
         else:
-            data["size"] = args.size
-    elif args.players is not None:
-        data.pop("size", None)     # the size follows the number of players
+            size_value = args.size          # a preset name
 
-    spec = MapSpec.from_dict(data)
-    spec.name = safe_map_name(args.name)
+    if args.spec or (args.describe and args.api_key):
+        # A full spec from a file or from the model. It has its own features.
+        used = ["--" + flag.replace("_", "-") for flag in _FEATURE_FLAGS if getattr(args, flag) not in (None, False)]
+        if used:
+            source = "--spec" if args.spec else "--api-key"
+            print(f"error: {', '.join(used)} cannot change a spec from {source}", file=sys.stderr)
+            return 2
+        if args.spec:
+            data = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        else:
+            from cnc_zh_map_maker.ai_generator import MapGenerationError, spec_from_description
+            try:
+                data = spec_from_description(args.describe, args.api_key).to_dict()
+            except MapGenerationError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+        # Options on the command line win over the spec.
+        for key in ("players", "theme", "time_of_day", "layout", "seed"):
+            value = getattr(args, key)
+            if value is not None:
+                data[key] = value
+        if size_word or size_value:
+            data["size"] = size_word or size_value
+        elif args.players is not None:
+            data.pop("size", None)     # the size follows the number of players
+        spec = MapSpec.from_dict(data)
+    else:
+        # Options, with the keywords of a description as their first values.
+        options = options_from_text(args.describe) if args.describe else MapOptions()
+        for key in ("players", "theme", "time_of_day", "layout", "seed", "ground", "middle", "trees", "supplies", "oil"):
+            value = getattr(args, key)
+            if value is not None:
+                setattr(options, key, value)
+        for key in ("chokepoints", "forests", "rocks", "village"):
+            if getattr(args, key):
+                setattr(options, key, True)
+        if args.no_center_tech:
+            options.center_tech = False
+        if size_word:
+            options.size = size_word
+        spec = spec_from_options(options)
+        if size_value:
+            spec.size = MapSpec.from_dict({"players": spec.players, "size": size_value}).size or spec.size
+
+    if args.name:
+        spec.name = safe_map_name(args.name)
     generated = build_map(spec)
     if args.print_spec:
         print(json.dumps(spec.to_dict(), indent=2))

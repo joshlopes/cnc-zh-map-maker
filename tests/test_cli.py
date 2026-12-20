@@ -104,3 +104,43 @@ def test_a_file_that_is_not_a_map_gives_an_error(tmp_path, capsys):
     assert main(["info", str(path)]) == 2
     assert "not a valid map file" in capsys.readouterr().err
     assert main(["info", str(tmp_path / "missing.map")]) == 2
+
+
+def test_create_from_options(tmp_path, capsys):
+    arguments = [
+        "create", "From Options", "--players", "4", "--theme", "Snow", "--middle", "plateau", "--chokepoints",
+        "--village", "--ground", "flat", "--trees", "none", "--supplies", "3", "--oil", "0", "--no-center-tech",
+        "--size", "large", "--print-spec", "-o", str(tmp_path),
+    ]
+    assert main(arguments) == 0
+    out = capsys.readouterr().out
+    spec = json.loads(out[: out.rindex("}") + 1])
+    assert (spec["players"], spec["theme"], spec["supplies_per_player"], spec["oil_per_player"]) == (4, "snow", 3, 0)
+    assert spec["center_tech"] is False and spec["roughness"] == 0.1 and spec["trees"] == 0.0
+    assert [feature["type"] for feature in spec["features"]] == ["plateau", "ridge", "village"]
+    map_file = MapFile.from_file(tmp_path / "From Options" / "From Options.map")
+    assert map_file.num_start_positions == 4
+    assert sum(obj.name == "SupplyDock" for obj in map_file.objects) == 12
+    assert not any(obj.name == "TechOilDerrick" for obj in map_file.objects)
+    assert "repair:" not in out
+
+
+def test_create_without_a_name_takes_the_name_from_the_options(tmp_path, capsys):
+    assert main(["create", "--players", "3", "--theme", "desert", "--middle", "plateau", "-o", str(tmp_path)]) == 0
+    assert (tmp_path / "Desert Plateau 3P" / "Desert Plateau 3P.map").is_file()
+    assert "Desert Plateau 3P.map" in capsys.readouterr().out
+
+
+def test_feature_options_cannot_change_a_spec_file(tmp_path, capsys):
+    (tmp_path / "spec.json").write_text("{}", encoding="utf-8")
+    arguments = ["create", "Mix", "--spec", str(tmp_path / "spec.json"), "--middle", "plateau", "--village"]
+    assert main(arguments + ["-o", str(tmp_path)]) == 2
+    assert "--middle, --village cannot change a spec from --spec" in capsys.readouterr().err
+    assert not (tmp_path / "Mix").exists()
+
+
+def test_an_unknown_choice_stops_the_command(capsys):
+    with pytest.raises(SystemExit) as stop:
+        main(["create", "Lava", "--theme", "lava"])
+    assert stop.value.code == 2
+    assert "invalid choice: 'lava'" in capsys.readouterr().err

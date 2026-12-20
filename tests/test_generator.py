@@ -11,11 +11,17 @@ from cnc_zh_map_maker import generator, terrain
 from cnc_zh_map_maker.generator import (
     THEMES,
     Feature,
+    MapOptions,
     MapSpec,
+    auto_name,
     build_map,
     map_size,
+    options_from_text,
+    scaled_size,
+    spec_from_options,
     spec_from_text,
     start_positions,
+    unfair_buildings,
 )
 from cnc_zh_map_maker.validate import validate_map
 
@@ -148,9 +154,24 @@ def test_map_is_fair(players):
         to_centre.append(math.hypot(base.x - centre[0], base.y - centre[1]))
         to_dock.append(min(math.hypot(base.x - dock.x, base.y - dock.y) for dock in docks))
     assert max(to_centre) - min(to_centre) < 1.0
-    assert max(to_dock) - min(to_dock) < 15.0
+    assert max(to_dock) - min(to_dock) < 1.0
     # Real maps have the first supply dock 280 to 590 world units from the start.
     assert 250 <= min(to_dock) <= 600
+
+
+def test_a_building_without_a_copy_is_not_fair():
+    generated = build_map(spec_from_options(MapOptions(players=4, village=True)))
+    assert unfair_buildings(generated) == []
+
+    objects = generated.map_file.objects
+    dock = next(obj for obj in objects if obj.name == "SupplyDock")
+    objects.remove(dock)
+    problems = unfair_buildings(generated)
+    # The dock before it in the turn has no copy now.
+    assert len(problems) == 1 and problems[0].startswith("SupplyDock at (")
+
+    # A map that is not mirrored has no copies to compare.
+    assert unfair_buildings(build_map(MapSpec(players=4, mirror=False))) == []
 
 
 def test_start_positions_keep_away_from_the_edge():
@@ -280,3 +301,85 @@ def test_random_specs_give_maps_that_play(seed):
     assert not {issue.code for issue in generated.issues} & PLAY_CODES
     assert len(generated.repairs) < 3, "the repair took all terrain features away"
     assert generated.map_file.num_start_positions == generated.spec.players
+
+
+# ── Options: the form of the GUI and the flags of the CLI ──────────────────
+
+def test_default_options_give_a_small_map_with_a_hill():
+    spec = spec_from_options(MapOptions())
+    assert (spec.name, spec.players, spec.theme, spec.time_of_day) == ("Grass Hill 2P", 2, "grass", "afternoon")
+    assert spec.size == scaled_size(2, 1.0)
+    assert [feature.type for feature in spec.features] == ["hill"]
+
+
+def test_options_set_the_spec_and_place_the_features():
+    spec = spec_from_options(MapOptions(
+        name="  My Map ", players=4, theme="desert", time_of_day="night", size="large", layout="sides",
+        ground="flat", middle="plateau", chokepoints=True, forests=True, rocks=True, village=True,
+        trees="none", supplies=3, oil=2, center_tech=False, seed=9,
+    ))
+    assert spec.name == "My Map"
+    assert (spec.players, spec.theme, spec.time_of_day, spec.layout, spec.seed) == (4, "desert", "night", "sides", 9)
+    assert spec.size == scaled_size(4, 1.3)
+    assert (spec.roughness, spec.trees, spec.supplies_per_player, spec.oil_per_player) == (0.1, 0.0, 3, 2)
+    assert spec.center_tech is False
+    assert [feature.type for feature in spec.features] == ["plateau", "ridge", "village", "rocks", "forest", "forest"]
+    assert spec.features[0].ramps == 4
+
+
+def test_the_name_follows_the_options_when_it_is_empty():
+    assert auto_name(MapOptions(players=4, theme="desert", middle="plateau")) == "Desert Plateau 4P"
+    assert auto_name(MapOptions(players=3, theme="snow", chokepoints=True)) == "Snow Pass 3P"
+    assert spec_from_options(MapOptions(players=8, theme="urban", middle="open")).name == "Urban Plains 8P"
+
+
+def test_bad_option_values_become_defaults():
+    options = MapOptions.from_dict({
+        "players": 99, "theme": "lava", "middle": 5, "supplies": "many", "oil": 7, "seed": -3,
+        "chokepoints": 1, "size": "LARGE", "name": None,
+    })
+    assert (options.players, options.theme, options.middle, options.supplies, options.oil) == (8, "grass", "hill", 2, 2)
+    assert (options.seed, options.chokepoints, options.size, options.name) == (0, True, "large", "")
+    assert MapOptions.from_dict(None) == MapOptions()
+    assert MapOptions.from_dict("text") == MapOptions()
+    choices = MapOptions(players=5, village=True, trees="many", name="Five")
+    assert MapOptions.from_dict(choices.to_dict()) == choices
+    # A spec from options with bad values is still a spec that builds.
+    assert spec_from_options(MapOptions(players=40, theme="lava", middle="lake")).players == 8
+
+
+def test_keywords_give_options():
+    options = options_from_text("Large 4 player snow map at night with a plateau, rich in oil")
+    assert (options.players, options.theme, options.time_of_day, options.size) == (4, "snow", "night", "large")
+    assert (options.middle, options.supplies, options.oil) == ("plateau", 3, 2)
+    assert options_from_text("2p forest chokepoints").middle == "open"
+    assert options_from_text("").middle == "hill"
+    assert options_from_text("6 player grass valley").middle == "valley"
+    passes = options_from_text("4p desert canyon pass with a village")
+    assert (passes.chokepoints, passes.rocks, passes.village, passes.forests) == (True, True, True, False)
+
+
+OPTION_SETS = [
+    dict(players=2, layout="corners", middle="plateau", chokepoints=True, village=True),
+    dict(players=2, layout="sides", size="small", ground="flat", middle="open", supplies=1, oil=0,
+         center_tech=False, trees="none"),
+    dict(players=3, middle="valley", chokepoints=True, forests=True, rocks=True),
+    dict(players=4, layout="sides", size="large", ground="hilly", middle="hill", chokepoints=True, supplies=3, oil=2),
+    dict(players=4, layout="circle", middle="plateau", village=True, rocks=True, forests=True, trees="many"),
+    dict(players=5, size="small", middle="plateau", chokepoints=True),
+    dict(players=6, ground="hilly", middle="valley", village=True, supplies=3),
+    dict(players=7, size="large", middle="open", chokepoints=True, rocks=True),
+    dict(players=8, middle="plateau", chokepoints=True, village=True, forests=True, rocks=True, supplies=3, oil=2),
+    dict(players=8, size="small", ground="flat", middle="hill", trees="few"),
+]
+
+
+@pytest.mark.parametrize("choices", OPTION_SETS, ids=lambda choices: f"{choices['players']}p-{choices['middle']}")
+def test_a_map_from_options_plays_without_a_repair(choices):
+    # tools/options_sweep.py builds all 1584 combinations; this is a sample.
+    generated = build_map(spec_from_options(MapOptions(**choices)))
+    assert generated.issues == []
+    assert generated.repairs == []
+    assert generated.map_file.num_start_positions == choices["players"]
+    # Every player has the same buildings, at the same place of their part.
+    assert unfair_buildings(generated) == []
