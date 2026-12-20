@@ -205,7 +205,7 @@ def cmd_create(args: argparse.Namespace) -> int:
 
     if args.spec or (args.describe and args.api_key):
         # A full spec from a file or from the model. It has its own features.
-        used = ["--" + flag.replace("_", "-") for flag in _FEATURE_FLAGS if getattr(args, flag) not in (None, False)]
+        used = ["--" + flag.replace("_", "-") for flag in _FEATURE_FLAGS if getattr(args, flag) is not None and getattr(args, flag) is not False]
         if used:
             source = "--spec" if args.spec else "--api-key"
             print(f"error: {', '.join(used)} cannot change a spec from {source}", file=sys.stderr)

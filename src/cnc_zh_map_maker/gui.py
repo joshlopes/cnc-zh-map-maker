@@ -764,6 +764,8 @@ class MapMakerApp:
         self.name_hint.config(text="" if options.name else f"empty: {auto_name(options)}")
         width, height = scaled_size(players, SIZE_WORDS[options.size])
         self.size_hint.config(text=f"{width} x {height} cells")
+        if by_person and str(self.generate_btn.cget("state")) == "disabled":
+            self._edited_while_generating = True
         if by_person and self.current_map is not None and self.tab == "options":
             self._set_status("Options changed. Press Generate Map.", COLORS["warn"])
 
@@ -779,15 +781,18 @@ class MapMakerApp:
 
     def _save_api_key(self):
         self.config["api_key"] = self.api_key_var.get().strip()
-        self._save_config()
-        self._set_status("API key saved", COLORS["success"])
+        if self._save_config():
+            self._set_status("API key saved", COLORS["success"])
+        else:
+            self._set_status("Could not save the API key; it is used until you close the program", COLORS["warn"])
         self._refresh_api_status()
 
-    def _save_config(self) -> None:
+    def _save_config(self) -> bool:
         try:
             save_config(self.config)
         except OSError:
-            pass    # a home folder that cannot be written must not stop the work
+            return False    # a home folder that cannot be written must not stop the work
+        return True
 
     def _refresh_api_status(self):
         if (self.api_key_var.get() or "").strip():
@@ -839,6 +844,7 @@ class MapMakerApp:
         self.config["tab"] = self.tab
         self._save_config()
 
+        self._edited_while_generating = False
         self.generate_btn.config(state="disabled", text="Generating…")
         self._set_status("Creating map…", COLORS["warn"])
 
@@ -882,7 +888,10 @@ class MapMakerApp:
     def _on_generate_success(self):
         c = COLORS
         self.generate_btn.config(state="normal", text="Generate Map")
-        self._set_status(f"Created '{self.current_map_name}'", c["success"])
+        if getattr(self, "_edited_while_generating", False) and self.tab == "options":
+            self._set_status("Options changed. Press Generate Map.", c["warn"])
+        else:
+            self._set_status(f"Created '{self.current_map_name}'", c["success"])
 
         self.install_btn.config(state="normal", cursor="hand2")
         self.install_btn.set_palette(bg=c["success"], hover_bg=c["success_h"],

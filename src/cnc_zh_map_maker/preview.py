@@ -57,6 +57,8 @@ def render_preview(map_file: MapFile, size: int = PREVIEW_SIZE) -> list[list[tup
     tiles = bt.tile_ndxes
     colours = [texture_colour(tex.name) for tex in bt.texture_classes] or [_DEFAULT_COLOUR]
     colour_of_tile: dict[int, tuple[int, int, int]] = {}
+    if not data or len(data) < hm.width * hm.height:
+        raise ValueError("the map has no usable height data")
     have_tiles = len(tiles) == hm.width * hm.height
     low = min(data) if data else 0
     high = max(data) if data else 0

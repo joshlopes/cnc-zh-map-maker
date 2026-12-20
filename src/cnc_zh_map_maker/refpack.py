@@ -68,7 +68,10 @@ def decompress(data: bytes) -> bytes:
         out = refpack_decode(data[8:])
     elif tag in _ZLIB_TAGS:
         try:
-            out = zlib.decompress(data[8:])
+            stream = zlib.decompressobj()
+            out = stream.decompress(data[8:], size + 1)
+            if not stream.eof and len(out) <= size:
+                raise zlib.error("incomplete stream")
         except zlib.error as exc:
             raise CompressionError(f"zlib stream is corrupt: {exc}") from exc
     else:

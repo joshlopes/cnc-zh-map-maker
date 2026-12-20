@@ -428,7 +428,7 @@ class MapBuilder:
         """
         self._height_ops.append((
             "ramp", float(start[0]), float(start[1]), float(end[0]), float(end[1]),
-            max(1.0, float(width)), max(0.0, float(max_slope or 0.0)),
+            max(1.0, float(width)), None if max_slope is None else max(0.0, float(max_slope)),
         ))
         return self
 
@@ -748,7 +748,7 @@ class MapBuilder:
                 # The file holds no height out of this range.
                 start_h = min(max(heights[self._index(sx, sy)], 0.0), MAX_HEIGHT)
                 end_h = min(max(heights[self._index(ex, ey)], 0.0), MAX_HEIGHT)
-                if max_slope:
+                if max_slope is not None:
                     limit = max_slope * math.hypot(ex - sx, ey - sy)
                     start_h = min(max(start_h, end_h - limit), end_h + limit)
                 reach = width * 1.6
@@ -1025,7 +1025,9 @@ class MapBuilder:
                 dx, dy = start.x - ox, start.y - oy
                 length = math.hypot(dx, dy)
             if length < 1.0:
-                continue
+                # The start is the map centre: the attack comes from the north.
+                dx, dy = 0.0, -1.0
+                length = min(self.width, self.height) / 2.0
             ux, uy = dx / length, dy / length          # towards this base
             px, py = -uy, ux                           # to the left of the attacker
             nearest = min(math.hypot(start.x - s.x, start.y - s.y) for s in others)

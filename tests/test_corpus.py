@@ -7,6 +7,9 @@ bytes, and must pass the rules that generated maps have to pass.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
 from cnc_zh_map_maker import MapFile
@@ -20,7 +23,14 @@ pytestmark = pytest.mark.skipif(CORPUS is None, reason="no corpus: run tools/fet
 
 @pytest.fixture(scope="module")
 def corpus_maps():
-    paths = sorted(CORPUS.rglob("*.map"))
+    def fail(error):
+        raise error
+
+    paths = sorted(
+        Path(root) / name
+        for root, _dirs, files in os.walk(CORPUS, onerror=fail)
+        for name in files if name.lower().endswith(".map")
+    )
     assert len(paths) >= 100, "the corpus folder holds too few maps"
     return paths
 

@@ -177,7 +177,7 @@ class GeneratedMap:
 def _int(value: object, default: int, low: int, high: int) -> int:
     try:
         number = int(float(value))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return min(max(number, low), high)
 

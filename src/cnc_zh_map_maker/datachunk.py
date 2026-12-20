@@ -370,6 +370,7 @@ class ChunkReader:
         self._check(2)
         count = self._raw(_U16)
         props = PropertyDict()
+        seen: set = set()
         for _ in range(count):
             key_and_type = self.read_int()
             kind = key_and_type & 0xFF
@@ -386,8 +387,9 @@ class ChunkReader:
                 value = self.read_unicode_string()
             else:
                 raise MapFormatError(f"dict pair {key!r} has unknown type {kind}")
-            if key in props:
+            if key in seen:
                 raise MapFormatError(f"dict repeats key {key!r}")
+            seen.add(key)
             props._items.append((key, DictType(kind), value))
         return props
 

@@ -266,9 +266,17 @@ def _check_sides(map_file: MapFile, error, warning, skirmish: bool) -> None:
     # the map, and reads the script list of that side without a check.
     if not any(side.faction == "FactionCivilian" for side in sides.sides):
         warning("skirmish-civilian", "no player with faction FactionCivilian; neutral buildings and human player scripts need it")
+    # SidesList::prepareForMP_or_Skirmish loads the standard skirmish scripts
+    # when no side holds a script. Only then a side without a list is fine.
+    any_scripts = any(
+        not entry.is_empty for entry in sides.script_lists
+    )
     for index, name in enumerate(names):
         if name.startswith("Skirmish") and index >= len(sides.script_lists):
-            error("skirmish-scripts", f"player {name!r} has no script list; the game reads it without a check")
+            if any_scripts:
+                error("skirmish-scripts", f"player {name!r} has no script list; the game reads it without a check")
+            else:
+                warning("skirmish-scripts", f"player {name!r} has no script list; the game fills it with the standard skirmish scripts")
     missing = [name for name in SKIRMISH_SIDES if name not in seen]
     if missing:
         factions = {side.faction for side in sides.sides}

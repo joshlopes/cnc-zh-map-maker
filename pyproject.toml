@@ -15,10 +15,10 @@ dev = [
     "pytest-cov",
 ]
 gui = [
-    "anthropic>=2.23",
+    "anthropic>=2.23; python_version >= '3.10'",
 ]
 build = [
-    "anthropic>=2.23",
+    "anthropic>=2.23; python_version >= '3.10'",
     "pyinstaller>=6.0",
 ]
 
