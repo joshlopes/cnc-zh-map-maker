@@ -375,12 +375,16 @@ class MapMakerApp:
         try:
             self._icon_image = tk.PhotoImage(file=str(png))
             self.root.iconphoto(True, self._icon_image)
-            ico = find_asset("icon.ico")
-            if sys.platform == "win32" and ico is not None:
-                # The .ico has a small picture for the title bar and the taskbar.
-                self.root.iconbitmap(default=str(ico))
         except tk.TclError:
             return None
+        ico = find_asset("icon.ico")
+        if sys.platform == "win32" and ico is not None:
+            # The .ico has a small picture for the title bar and the taskbar.
+            # It is optional: the PNG stays if the .ico fails.
+            try:
+                self.root.iconbitmap(default=str(ico))
+            except tk.TclError:
+                pass
         return png
 
     def _set_geometry(self, w, h, *, min_width, min_height):

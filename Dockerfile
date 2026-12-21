@@ -22,6 +22,7 @@ RUN PYINSTALLER_INIT=$(find /opt/wineprefix -path "*/PyInstaller/building/build_
 # Copy project files
 WORKDIR /app
 COPY src/ src/
+COPY assets/ assets/
 COPY pyproject.toml .
 
 # Install our package
@@ -36,7 +37,7 @@ a = Analysis(
     ['src/cnc_zh_map_maker/gui.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('assets/icon.ico', 'assets'), ('assets/icon.png', 'assets')],
     hiddenimports=[
         'cnc_zh_map_maker',
         'cnc_zh_map_maker.ai_generator',
@@ -115,6 +116,7 @@ exe = EXE(
     upx=False,
     console=False,
     windowed=True,
+    icon='assets/icon.ico',
 )
 SPEC
 
