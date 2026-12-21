@@ -17,7 +17,7 @@ How the project proves that a map works:
 
 1. **Round trip.** `MapFile` reads each real map and writes the same bytes back (`zh-map roundtrip`).
 2. **Validator.** `validate.py` holds the rules of the engine as code. No real map has an error. `MapBuilder.build()` raises `MapValidationError` if a built map has one.
-3. **Options.** `tools/options_sweep.py` builds 3290 maps: one for each of the 2376 combinations of the basic options, 704 mixes of the landscape options (edge, river, lakes, mountains) and 210 maps by chance (`random_options`, 2 to 8 players). Each map must have no error and no warning, need no repair, and be fair.
+3. **Options.** `tools/options_sweep.py` builds 3374 maps: one for each of the 2376 combinations of the basic options, 704 mixes of the landscape options (edge, river, lakes, mountains) and 294 maps by chance (`random_options`, 2 to 8 players, with and without a size). Each map must have no error and no warning, need no repair, and be fair.
 4. **Game.** Load the map in Zero Hour. This needs a Windows machine with the game; it is not automated.
 
 ## Architecture
@@ -64,8 +64,8 @@ assets/
 - A cliff flag stops ground units. `add_cliff`, `add_ridge(cliff=True)` and `add_plateau(cliff=True)` set flags; `add_ramp` opens them.
 - A skirmish map needs the 14 standard sides, start waypoints `Player_N_Start`, paths `CenterN` / `FlankN` / `BackdoorN` into each base and areas `InnerPerimeterN` / `OuterPerimeterN` / `CombatZone`. `MapBuilder` adds all of them.
 - A map must sit in a folder with its own name: `save_map` writes `<dir>/<name>/<name>.map` and the preview `<name>.tga`.
-- `MapOptions` holds the choices of a person: players, theme, size, ground, middle, edge, landscape (mountains, river, lakes, chokepoints), features, supplies, seed. It has no coordinates. `spec_from_options` makes the `MapSpec`; this needs no AI. The form of the GUI and the flags of `zh-map create` are these options. `options_from_text` sets them from keywords (English and Portuguese words).
-- `random_options(players, seed)` chooses all the options by chance and gives the map a name (`random_name`, English or Portuguese). The Quick tab of the GUI and `zh-map create --random` use it. A seed gives the same map each time.
+- `MapOptions` holds the choices of a person: players, theme, size (or `cells`: a square map with a side in cells, kept in `cell_range(players)`), ground, middle, edge, landscape (mountains, river, lakes, chokepoints), features, supplies, seed. It has no coordinates. `spec_from_options` makes the `MapSpec`; this needs no AI. The form of the GUI and the flags of `zh-map create` are these options. `options_from_text` sets them from keywords (English and Portuguese words).
+- `random_options(players, seed)` chooses all the options by chance and gives the map a name (`random_name`, English or Portuguese). The Quick tab of the GUI and `zh-map create --random` use it. A seed gives the same map each time. `size=` or `cells=` fixes the size; the other choices of the seed stay the same.
 - Water is one water area over the whole map at one height (`set_water_level`). `add_lake`, `add_river` and `add_sea` lower the ground below it; ground units cannot cross water, so `add_ford` makes the ways across. Roads are pairs of objects (`add_road`); a road does not change where units can go.
 - The generator makes each landscape feature once and turns it around the map centre for each player, like the buildings. A feature that does not fit is made smaller or left out: water and mountains keep off the bases, and the sea and a mountain rim go around each base.
 - `MapBuilder.survey()` gives a `Ground`: the cells that ground units can use. The generator uses it to place buildings on land that a base can reach, to lay roads, and to keep trees off roads and ramps.
@@ -79,7 +79,7 @@ assets/
 python3 -m pytest tests/ -q                     # about 2 minutes
 python tools/fetch_corpus.py                     # once: 406 real maps
 python3 -m pytest tests/test_corpus.py -q        # about 70 s, skipped without the corpus
-python tools/options_sweep.py                    # about 8 minutes on 8 cores: 3290 maps
+python tools/options_sweep.py                    # about 8 minutes on 8 cores: 3374 maps
 python tools/options_sweep.py 8 2/4              # 8 processes, the second quarter of the maps
 ```
 
@@ -128,6 +128,7 @@ zh-map create --random --players 2 --language pt -o output/
 zh-map create "My Map" --players 4 --theme desert -o output/
 zh-map create --players 4 --theme snow --time night --middle plateau --chokepoints --village -o output/
 zh-map create --players 2 --edge sea --river --lakes --mountains -o output/
+zh-map create --random --players 4 --size 320 -o output/   # a square map, 320 x 320 cells
 zh-map create --help                                  # all options: size, layout, ground, edge, trees, supplies, oil, seed
 zh-map create "Pass" --describe "4p snow chokepoints at night" -o output/
 zh-map validate "output/My Map/My Map.map"
@@ -140,7 +141,7 @@ zh-map names textures Sand
 
 ## GUI and exe
 
-- `zh-map-gui` starts the GUI. The Quick tab asks only for the number of opponents and uses `random_options`; it puts its choices in the form of the Options tab. The Options tab is a form for `MapOptions`. These two tabs need no AI and no network. The "Describe in words" tab uses Claude with an API key and reads keywords without one.
+- `zh-map-gui` starts the GUI. The Quick tab asks for the number of opponents and the size (random, small, medium, large or a side in cells) and uses `random_options`; it puts its choices in the form of the Options tab. The Options tab is a form for `MapOptions`. These two tabs need no AI and no network. The "Describe in words" tab uses Claude with an API key and reads keywords without one.
 - The GUI holds no text for a person: each text has a key in `i18n.py`, in English and in European Portuguese, and the code calls `t(key)`. The switch in the header changes the language while the window is open; the first start takes the language of the system. `tests/test_i18n.py` compares the two tables and scans `gui.py` for literal texts. A new option value needs a `value.<group>.<value>` key in both tables.
 - Worker threads must not call Tk. They put the result in a queue and the main thread polls it (`_poll_result`).
 - `python build_exe.py` builds `dist/ZH-Map-Maker.exe` with PyInstaller (one file). `python build_exe.py --onedir` builds the folder `dist/ZH-Map-Maker/`. The one-file exe unpacks about 4800 files at each start: on a slow laptop with Defender the window takes about 2 minutes. The folder build starts in seconds; install it for a person. Both show `assets/splash.png` at once, and `gui.close_splash` closes it when the window is ready. It gives the exe `assets/icon.ico` and puts both icon files in the bundle. The window finds them with `gui.find_asset` (in `sys._MEIPASS/assets` first, then in `assets/`); with no file the window keeps the icon of Tk. To change the icon, edit `tools/make_icon.py`, run it and commit the two files. A push to `main` builds and publishes a release (`.github/workflows/release.yml`).

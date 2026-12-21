@@ -4,7 +4,7 @@
     python tools/options_sweep.py [processes] [part/parts]
 
 The options of the form and of ``zh-map create`` must give a playable map in
-every combination. This tool builds 3290 maps, in three parts:
+every combination. This tool builds 3374 maps, in three parts:
 
 - 2376 maps: each number of players, each layout, size, ground and middle,
   with and without chokepoints, once with no extra objects and once with all
@@ -12,8 +12,10 @@ every combination. This tool builds 3290 maps, in three parts:
 - 704 maps for the landscape: each number of players and layout, each map
   edge, with and without a river, lakes and mountains. The seed of the
   combination takes the other options, twice.
-- 210 maps by chance: ``random_options`` for each number of players, with 30
-  seeds. This is what the Quick tab of the GUI makes.
+- 294 maps by chance: ``random_options`` for each number of players, with 30
+  seeds. This is what the Quick tab of the GUI makes. Then 3 seeds for each
+  size that a person can give there: small, large, and the smallest and the
+  largest side in cells.
 
 A map fails when the validator has an error or a warning for it, when the
 generator had to repair it, or when a player has a building that another
@@ -44,6 +46,7 @@ from cnc_zh_map_maker.generator import (
     TREE_AMOUNTS,
     MapOptions,
     build_map,
+    cell_range,
     random_options,
     spec_from_options,
     unfair_buildings,
@@ -96,9 +99,13 @@ def landscapes() -> list[dict]:
 
 def by_chance() -> list[dict]:
     """The maps of the Quick tab: only the number of players is given."""
-    return [
-        random_options(players, seed=seed).to_dict() for players in range(2, 9) for seed in range(1, 31)
-    ]
+    choices = [random_options(players, seed=seed).to_dict() for players in range(2, 9) for seed in range(1, 31)]
+    for players in range(2, 9):
+        sizes = [("small", 0), ("large", 0)] + [(None, cells) for cells in cell_range(players)]
+        for size, cells in sizes:
+            for seed in range(31, 34):
+                choices.append(random_options(players, seed=seed, size=size, cells=cells).to_dict())
+    return choices
 
 
 def build(choice: dict) -> tuple[dict, list[str]]:

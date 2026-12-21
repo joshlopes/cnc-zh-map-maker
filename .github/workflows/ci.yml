@@ -91,7 +91,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --no-deps -e .
 
-      # The form of the GUI, the flags of the CLI and the Quick tab: 3290
+      # The form of the GUI, the flags of the CLI and the Quick tab: 3374
       # maps, each one valid and fair, with no warning and no repair. Each
       # of the four jobs builds every fourth map.
       - name: Build a map for each combination

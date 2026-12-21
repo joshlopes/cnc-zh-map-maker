@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     basics = create.add_argument_group("the map")
     basics.add_argument("--players", type=int, choices=range(2, 9), metavar="2..8")
     basics.add_argument("--theme", "--terrain", dest="theme", type=str.lower, choices=sorted(generator.THEMES))
-    basics.add_argument("--size", help="small, medium, large, WIDTHxHEIGHT in cells, or a preset name")
+    basics.add_argument("--size", help="small, medium, large, a side in cells (a square map), WIDTHxHEIGHT in cells, or a preset name")
     basics.add_argument("--time", dest="time_of_day", type=str.lower, choices=list(generator.TIMES))
     basics.add_argument("--layout", type=str.lower, choices=generator.LAYOUTS, help="where the bases are")
     basics.add_argument("--seed", type=int, help="another seed changes the small details; with --random, the whole map")
@@ -207,11 +207,14 @@ def cmd_create(args: argparse.Namespace) -> int:
         MapOptions, MapSpec, build_map, options_from_text, random_name, random_options, spec_from_options,
     )
 
-    size_word, size_value = None, None
+    size_word, size_value, size_cells = None, None, 0
     if args.size:
         text = args.size.lower()
         if text in generator.SIZE_WORDS:
             size_word = "medium" if text == "auto" else text
+        elif text.isdigit():
+            size_cells = int(text)
+            size_value = [size_cells, size_cells]
         elif "x" in text and text.replace("x", "").isdigit():
             width, height = text.split("x")
             size_value = [int(width), int(height)]
@@ -271,6 +274,9 @@ def cmd_create(args: argparse.Namespace) -> int:
             options.name = random_name(options, random.Random(options.seed), args.language, taken=taken)
         if size_word:
             options.size = size_word
+        if size_cells:
+            options.cells = size_cells
+            size_value = None           # the options keep the side in the range of the players
         spec = spec_from_options(options, args.language)
         if size_value:
             spec.size = MapSpec.from_dict({"players": spec.players, "size": size_value}).size or spec.size

@@ -94,7 +94,9 @@ def test_portuguese_is_european_portuguese():
 def test_every_choice_of_the_generator_has_a_label():
     # A new value of an option needs a text here. Without one, the window shows the English value.
     choices = {
-        "theme": generator.THEMES, "time": generator.TIMES, "size": generator.SIZES,
+        "theme": generator.THEMES, "time": generator.TIMES,
+        # The size buttons also have "random" (Quick tab) and "custom" (a side in cells).
+        "size": ("random",) + generator.SIZES + ("custom",),
         "layout": generator.LAYOUTS, "ground": generator.GROUNDS, "middle": generator.MIDDLES,
         "edge": generator.EDGES, "trees": generator.TREE_AMOUNTS,
     }

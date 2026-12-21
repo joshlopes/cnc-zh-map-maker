@@ -290,6 +290,38 @@ def test_chance_uses_all_the_kinds_of_landscape():
     assert all(options.size == "medium" for options in many if options.players >= 7)
 
 
+def test_a_size_for_a_map_by_chance():
+    """The Quick tab can fix the size. The other choices of the seed stay."""
+    chosen = random_options(4, seed=21)
+    for size in ("small", "medium", "large"):
+        sized = random_options(4, seed=21, size=size)
+        assert sized.size == size
+        assert sized.to_dict() | {"size": "", "name": ""} == chosen.to_dict() | {"size": "", "name": ""}
+    assert random_options(4, seed=21, size="huge").size == chosen.size
+    assert random_options(4, seed=21, cells=333).cells == 333
+    # A side out of the range moves into it.
+    assert random_options(8, seed=1, cells=120).cells == generator.cell_range(8)[0] == 200
+    assert random_options(2, seed=1, cells=900).cells == 500
+
+
+def test_the_range_of_a_side_in_cells():
+    assert [generator.cell_range(players) for players in (2, 4, 8)] == [(100, 500), (125, 500), (200, 500)]
+    assert generator.valid_cells(4, 50) == 125 and generator.valid_cells(4, 300) == 300
+    assert generator.valid_cells(4, 600) == 500
+
+
+@pytest.mark.parametrize("players, cells", [(2, 100), (4, 333), (8, 200)])
+def test_a_map_with_a_side_in_cells_plays(players, cells):
+    options = random_options(players, seed=5, cells=cells)
+    generated = build_map(spec_from_options(options))
+    assert_good(generated, players)
+    hm = generated.map_file.height_map
+    assert (hm.playable_width, hm.playable_height) == (cells, cells)
+    # The side goes through plain data: the form, the config, a JSON file.
+    assert MapOptions.from_dict(options.to_dict()) == options
+    assert MapOptions.from_dict({"cells": "x"}).cells == 0 and MapOptions.from_dict({"cells": 9000}).cells == 500
+
+
 def test_the_name_of_a_map_by_chance():
     english = random_options(4, seed=30)
     portuguese = random_options(4, seed=30, language="pt")
@@ -341,7 +373,7 @@ def sweep_tool():
 def test_the_sweep_builds_the_options_the_landscape_and_maps_by_chance():
     tool = sweep_tool()
     parts = (tool.combinations(), tool.landscapes(), tool.by_chance())
-    assert [len(part) for part in parts] == [2376, 704, 210]
+    assert [len(part) for part in parts] == [2376, 704, 294]
     for part in parts:
         assert {choice["players"] for choice in part} == set(range(2, 9))
         for choice in part:
@@ -356,7 +388,7 @@ def test_the_sweep_builds_the_options_the_landscape_and_maps_by_chance():
 
 def test_the_parts_of_the_sweep_hold_each_map_once():
     tool = sweep_tool()
-    maps = list(range(3290))
+    maps = list(range(3374))
     parts = [tool.share(maps, f"{part}/4") for part in range(1, 5)]
     assert sorted(number for part in parts for number in part) == maps
     assert max(len(part) for part in parts) - min(len(part) for part in parts) <= 1
