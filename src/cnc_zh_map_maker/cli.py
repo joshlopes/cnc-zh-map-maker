@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -44,7 +45,8 @@ def main(argv: list[str] | None = None) -> int:
         "create",
         help="generate a new skirmish map",
         description="Generate a skirmish map from options. The options need no AI. "
-        "Without an option, a map has 2 players, grass, rolling ground and a hill in the middle.",
+        "Without an option, a map has 2 players, grass, rolling ground and a hill in the middle. "
+        "With --random, chance makes the choices: mountains, rivers, lakes, sea, roads, villages.",
     )
     create.add_argument("name", nargs="?", default="", help='without a name, the options give one, such as "Desert Plateau 4P"')
     basics = create.add_argument_group("the map")
@@ -53,11 +55,21 @@ def main(argv: list[str] | None = None) -> int:
     basics.add_argument("--size", help="small, medium, large, WIDTHxHEIGHT in cells, or a preset name")
     basics.add_argument("--time", dest="time_of_day", type=str.lower, choices=list(generator.TIMES))
     basics.add_argument("--layout", type=str.lower, choices=generator.LAYOUTS, help="where the bases are")
-    basics.add_argument("--seed", type=int, help="another seed changes the small details")
+    basics.add_argument("--seed", type=int, help="another seed changes the small details; with --random, the whole map")
+    basics.add_argument(
+        "--random", action="store_true",
+        help="choose all options by chance; give --players, and other options if you want to fix them",
+    )
+    basics.add_argument("--language", type=str.lower, choices=("en", "pt"), default="en", help="the language of the name of a map that gets no name")
     features = create.add_argument_group("terrain and objects")
     features.add_argument("--ground", type=str.lower, choices=list(generator.GROUNDS))
     features.add_argument("--middle", type=str.lower, choices=generator.MIDDLES, help="the centre of the map")
-    features.add_argument("--chokepoints", action="store_true", help="a wall with a gap between each two bases")
+    features.add_argument("--edge", type=str.lower, choices=generator.EDGES, help="what lies around the land")
+    features.add_argument("--mountains", action="store_true", help="mountains that units go around, with passes")
+    features.add_argument("--river", action="store_true", help="a river between the bases, with fords")
+    features.add_argument("--lakes", action="store_true", help="lakes between the bases")
+    features.add_argument("--no-roads", action="store_true", help="no roads between the bases")
+    features.add_argument("--chokepoints", action="store_true", help="one narrow way between each two bases")
     features.add_argument("--forests", action="store_true", help="woods between the bases")
     features.add_argument("--rocks", action="store_true", help="rock fields between the bases")
     features.add_argument("--village", action="store_true", help="civilian buildings that infantry can enter")
@@ -184,13 +196,16 @@ def cmd_roundtrip(args: argparse.Namespace) -> int:
 
 # Options of "create" that place features. They need the options path.
 _FEATURE_FLAGS = (
-    "ground", "middle", "chokepoints", "forests", "rocks", "village", "trees", "supplies", "oil", "no_center_tech",
+    "random", "ground", "middle", "edge", "mountains", "river", "lakes", "no_roads", "chokepoints", "forests",
+    "rocks", "village", "trees", "supplies", "oil", "no_center_tech",
 )
 
 
 def cmd_create(args: argparse.Namespace) -> int:
     from cnc_zh_map_maker.builder import safe_map_name, save_map
-    from cnc_zh_map_maker.generator import MapOptions, MapSpec, build_map, options_from_text, spec_from_options
+    from cnc_zh_map_maker.generator import (
+        MapOptions, MapSpec, build_map, options_from_text, random_name, random_options, spec_from_options,
+    )
 
     size_word, size_value = None, None
     if args.size:
@@ -231,19 +246,27 @@ def cmd_create(args: argparse.Namespace) -> int:
         spec = MapSpec.from_dict(data)
     else:
         # Options, with the keywords of a description as their first values.
-        options = options_from_text(args.describe) if args.describe else MapOptions()
-        for key in ("players", "theme", "time_of_day", "layout", "seed", "ground", "middle", "trees", "supplies", "oil"):
+        if args.random:
+            options = random_options(args.players or 2, seed=args.seed, language=args.language)
+        else:
+            options = options_from_text(args.describe) if args.describe else MapOptions()
+        for key in ("players", "theme", "time_of_day", "layout", "seed", "ground", "middle", "edge", "trees", "supplies", "oil"):
             value = getattr(args, key)
             if value is not None:
                 setattr(options, key, value)
-        for key in ("chokepoints", "forests", "rocks", "village"):
+        for key in ("chokepoints", "mountains", "river", "lakes", "forests", "rocks", "village"):
             if getattr(args, key):
                 setattr(options, key, True)
         if args.no_center_tech:
             options.center_tech = False
+        if args.no_roads:
+            options.roads = False
+        if args.random:
+            # The name fits the options as they are now.
+            options.name = random_name(options, random.Random(options.seed), args.language)
         if size_word:
             options.size = size_word
-        spec = spec_from_options(options)
+        spec = spec_from_options(options, args.language)
         if size_value:
             spec.size = MapSpec.from_dict({"players": spec.players, "size": size_value}).size or spec.size
 
