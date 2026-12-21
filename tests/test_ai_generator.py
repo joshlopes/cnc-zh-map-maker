@@ -32,14 +32,16 @@ ANSWER = {
     "supplies_per_player": 2,
     "oil_per_player": 1,
     "center_tech": True,
+    "edge": "mountains",
+    "roads": True,
     "features": [
         {
             "type": "ridge", "x": 0.5, "y": 0.35, "x2": 0.5, "y2": 0.0, "radius": 0, "height": 20,
-            "width": 0.03, "density": 0, "count": 1, "kind": "TechOilDerrick", "ramps": 1,
+            "width": 0.03, "density": 0, "count": 1, "kind": "TechOilDerrick", "ramps": 1, "rugged": 0,
         },
         {
             "type": "plateau", "x": 0.5, "y": 0.5, "x2": 0, "y2": 0, "radius": 0.12, "height": 16,
-            "width": 0.02, "density": 0, "count": 1, "kind": "TechOilDerrick", "ramps": 4,
+            "width": 0.02, "density": 0, "count": 1, "kind": "TechOilDerrick", "ramps": 4, "rugged": 0.5,
         },
     ],
 }
@@ -169,6 +171,26 @@ def test_api_errors_give_a_clear_error():
     for error, message in cases:
         with pytest.raises(MapGenerationError, match=message):
             spec_from_description("a map", client=StubClient(error=error))
+
+
+def test_an_error_has_a_code_for_a_window_in_another_language():
+    with pytest.raises(MapGenerationError) as caught:
+        spec_from_description("   ", client=StubClient(json.dumps(ANSWER)))
+    assert (caught.value.code, caught.value.values) == ("description-empty", {})
+
+    with pytest.raises(MapGenerationError) as caught:
+        spec_from_description("x" * (MAX_DESCRIPTION_CHARS + 1), client=StubClient(json.dumps(ANSWER)))
+    assert caught.value.code == "description-long"
+    assert caught.value.values == {"count": MAX_DESCRIPTION_CHARS + 1, "limit": MAX_DESCRIPTION_CHARS}
+    assert str(caught.value) == f"The description has {MAX_DESCRIPTION_CHARS + 1} characters. Use {MAX_DESCRIPTION_CHARS} or fewer."
+
+    with pytest.raises(MapGenerationError) as caught:
+        spec_from_description("a map", client=StubClient("", stop_reason="refusal"))
+    assert caught.value.code == "model-refused"
+
+    # A code with no text, and values that do not fit a text, do not raise.
+    assert str(MapGenerationError("something new")) == "something new"
+    assert str(MapGenerationError("api-model-unknown")) == "The model {model} does not exist."
 
 
 def test_without_a_key_the_keywords_are_used(monkeypatch):
