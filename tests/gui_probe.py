@@ -298,6 +298,12 @@ def second(home: Path) -> dict:
     app = gui.MapMakerApp()
     app.root.withdraw()
     report = {"tabs": list(app._tabs), "start": state(app), "config": read_config()}
+    # The icon of the window: the file it came from and the picture that Tk holds.
+    image = getattr(app, "_icon_image", None)
+    report["icon"] = {
+        "file": str(app.icon_file) if app.icon_file else None,
+        "size": [image.width(), image.height()] if image is not None else None,
+    }
     app.root.destroy()
     return report
 

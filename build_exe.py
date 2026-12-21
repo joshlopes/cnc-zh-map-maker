@@ -2,7 +2,14 @@
 
 Run this on a Windows machine (or cross-compile environment):
     pip install pyinstaller anthropic
-    python build_exe.py
+    python build_exe.py            # dist/ZH-Map-Maker.exe: one file
+    python build_exe.py --onedir   # dist/ZH-Map-Maker/ZH-Map-Maker.exe: a folder
+
+The one-file exe unpacks about 4800 files to a Temp folder at each start.
+With Windows Defender on a slow laptop this takes about 2 minutes before the
+window shows. The folder build holds the files already unpacked, so the window
+shows in a few seconds. Install the folder and point the Desktop shortcut at
+the exe in it.
 """
 
 import subprocess
@@ -10,7 +17,7 @@ import sys
 from pathlib import Path
 
 
-def build():
+def build(onedir: bool = False):
     # Ensure PyInstaller is available
     try:
         import PyInstaller
@@ -25,7 +32,14 @@ def build():
         print("Installing anthropic SDK...")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "anthropic"])
 
-    src_dir = Path(__file__).parent / "src" / "cnc_zh_map_maker"
+    root = Path(__file__).parent
+    src_dir = root / "src" / "cnc_zh_map_maker"
+    # The icon (tools/make_icon.py): the .ico for the exe and its shortcuts,
+    # the PNG for the window. The GUI finds them in sys._MEIPASS/assets.
+    icon = root / "assets" / "icon.ico"
+    icon_png = root / "assets" / "icon.png"
+    # The start picture shows at once, before the exe unpacks. gui.main closes it.
+    splash = root / "assets" / "splash.png"
     main_script = src_dir / "gui.py"
 
     # Path-separator for --add-data is OS-dependent (Windows uses ';', POSIX ':')
@@ -33,11 +47,14 @@ def build():
 
     cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--onefile",
+        "--onedir" if onedir else "--onefile",
         "--windowed",  # No console window
         "--name", "ZH-Map-Maker",
-        "--icon", "NONE",
+        "--icon", str(icon),
+        "--splash", str(splash),
         "--add-data", f"{src_dir}{sep}cnc_zh_map_maker",
+        "--add-data", f"{icon}{sep}assets",
+        "--add-data", f"{icon_png}{sep}assets",
         # Hidden imports that PyInstaller might miss
         "--hidden-import", "cnc_zh_map_maker",
         "--hidden-import", "cnc_zh_map_maker.ai_generator",
@@ -80,9 +97,9 @@ def build():
     print()
     print("=" * 60)
     print("Build complete!")
-    print(f"Executable: dist/ZH-Map-Maker.exe")
+    print("Executable: " + ("dist/ZH-Map-Maker/ZH-Map-Maker.exe" if onedir else "dist/ZH-Map-Maker.exe"))
     print("=" * 60)
 
 
 if __name__ == "__main__":
-    build()
+    build(onedir="--onedir" in sys.argv[1:])

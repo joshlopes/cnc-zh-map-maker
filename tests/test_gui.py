@@ -79,6 +79,7 @@ def test_self_test_makes_a_valid_map(tmp_path):
     assert report["language"] in i18n.LANGUAGES and report["languages"] == list(i18n.LANGUAGES)
     assert report["quick_tab"] is True
     assert report["language_switch"] is True
+    assert report["icon"] == "icon.png"
     quick = report["quick"]
     assert quick["seed"] == gui.SELF_TEST_QUICK_SEED and quick["options"]["seed"] == gui.SELF_TEST_QUICK_SEED
     assert quick["players"] == gui.SELF_TEST_OPPONENTS + 1 == quick["options"]["players"]
@@ -349,6 +350,13 @@ def window(tmp_path_factory) -> dict:
         assert done.returncode == 0, done.stderr[-4000:]
         reports[step] = json.loads(path.read_text(encoding="utf-8"))
     return reports
+
+
+def test_the_window_gets_the_icon_of_the_program(window):
+    icon = window["second"]["icon"]
+
+    assert icon["file"] == str(ROOT / "assets" / "icon.png")
+    assert icon["size"] == [256, 256]
 
 
 def test_the_window_starts_on_the_quick_tab(window):

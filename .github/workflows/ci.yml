@@ -126,3 +126,16 @@ jobs:
         with:
           name: ZH-Map-Maker
           path: dist/ZH-Map-Maker.exe
+
+      # The folder build starts in seconds: it does not unpack at each start.
+      - name: Build folder
+        run: python build_exe.py --onedir
+
+      - name: Self test of the folder build
+        run: python tools/exe_self_test.py dist/ZH-Map-Maker/ZH-Map-Maker.exe
+
+      - name: Upload folder artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZH-Map-Maker-folder
+          path: dist/ZH-Map-Maker/
