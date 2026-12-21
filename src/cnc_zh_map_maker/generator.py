@@ -282,6 +282,22 @@ def scaled_size(players: int, factor: float) -> tuple[int, int]:
     )
 
 
+def cell_range(players: int) -> tuple[int, int]:
+    """The smallest and the largest side of a square map with a size in cells.
+
+    The smallest side is half the medium size for the number of players: a
+    smaller map has no room between the bases.
+    """
+    width, _ = _AUTO_SIZE[min(max(players, 2), 8)]
+    return max(MIN_SIZE, width // 2), MAX_SIZE
+
+
+def valid_cells(players: int, cells: int) -> int:
+    """A side in cells, moved into ``cell_range``."""
+    low, high = cell_range(players)
+    return min(max(int(cells), low), high)
+
+
 def map_size(spec: MapSpec) -> tuple[int, int]:
     if spec.size:
         return spec.size
@@ -1829,6 +1845,7 @@ class MapOptions:
     theme: str = "grass"            # a key of THEMES
     time_of_day: str = "afternoon"  # a key of TIMES
     size: str = "medium"            # small, medium, large: for the number of players
+    cells: int = 0                  # > 0: a square map of this side in cells; replaces size
     layout: str = "auto"            # where the bases are: auto, corners, sides, circle
     ground: str = "rolling"         # flat, rolling, hilly
     middle: str = "hill"            # the centre of the map: open, hill, plateau, valley, lake, mountain
@@ -1863,6 +1880,7 @@ class MapOptions:
         options.theme = choice("theme", THEMES)
         options.time_of_day = choice("time_of_day", TIMES)
         options.size = choice("size", SIZES)
+        options.cells = _int(data.get("cells"), 0, 0, MAX_SIZE)
         options.layout = choice("layout", LAYOUTS)
         options.ground = choice("ground", GROUNDS)
         options.middle = choice("middle", MIDDLES)
@@ -1938,7 +1956,11 @@ def spec_from_options(options: MapOptions, language: str = "en") -> MapSpec:
     spec.theme = options.theme
     spec.time_of_day = options.time_of_day
     spec.layout = options.layout
-    spec.size = scaled_size(spec.players, SIZE_WORDS[options.size])
+    if options.cells:
+        side = valid_cells(spec.players, options.cells)
+        spec.size = (side, side)
+    else:
+        spec.size = scaled_size(spec.players, SIZE_WORDS[options.size])
     spec.roughness = GROUNDS[options.ground]
     spec.trees = TREE_AMOUNTS[options.trees]
     spec.supplies_per_player = options.supplies
@@ -2121,13 +2143,17 @@ def _weighted(rng: random.Random, choices: dict) -> object:
 
 def random_options(
     players: int = 2, seed: int | None = None, language: str = "en", taken: tuple | list | set = (),
+    size: str | None = None, cells: int = 0,
 ) -> MapOptions:
     """Choices for a map that nobody has to think about: only the number of players.
 
     Every seed gives another map. Without a seed, every call gives another
     map. ``language`` is the language of the map name: "en" or "pt".
     ``taken`` holds the names of the maps that exist: the new name is not
-    one of them.
+    one of them. ``size`` ("small", "medium" or "large") fixes the size;
+    without it, chance chooses the size. ``cells`` gives a square map of
+    that side (see ``cell_range``). The other choices of a seed stay the
+    same for each size.
     """
     if seed is None:
         seed = random.SystemRandom().randrange(1, 2**31 - 1)
@@ -2148,6 +2174,10 @@ def random_options(
     if large and options.edge in ("mountains", "sea"):
         large = 100 if players == 2 else large + 20
     options.size = _weighted(rng, {"medium": 100 - large, "large": large})
+    if size in SIZES:
+        options.size = size
+    if cells:
+        options.cells = valid_cells(players, cells)
     options.river = rng.random() < 0.38
     options.lakes = rng.random() < 0.36
     options.mountains = rng.random() < 0.42

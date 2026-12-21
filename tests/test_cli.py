@@ -191,3 +191,11 @@ def test_chance_cannot_change_a_spec_file(tmp_path, capsys):
     (tmp_path / "spec.json").write_text("{}", encoding="utf-8")
     assert main(["create", "Mix", "--spec", str(tmp_path / "spec.json"), "--random", "--river", "-o", str(tmp_path)]) == 2
     assert "--random, --river cannot change a spec from --spec" in capsys.readouterr().err
+
+
+def test_create_with_a_side_in_cells(tmp_path, capsys):
+    # One number gives a square map. A side out of the range of the players moves into it.
+    assert main(["create", "--random", "--players", "4", "--seed", "3", "--size", "280", "-o", str(tmp_path)]) == 0
+    assert "280x280 cells" in capsys.readouterr().out
+    assert main(["create", "Tight", "--players", "8", "--size", "120", "-o", str(tmp_path)]) == 0
+    assert "200x200 cells" in capsys.readouterr().out

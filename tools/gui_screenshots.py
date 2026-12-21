@@ -47,7 +47,7 @@ QUICK_SEED_PT = 23
 #   shoot          save a picture with this name
 #   language       click a language in the header: "en" or "pt"
 #   tab            show a tab: "quick", "options" or "describe"
-#   quick          on the Quick tab, choose the opponents and generate with a seed
+#   quick          on the Quick tab, choose the opponents (and a size, a side) and generate with a seed
 #   options        put these choices in the form of the Options tab
 #   generate       press Generate Map on the tab that shows
 #   click_players  click a number of players on the Options tab
@@ -95,6 +95,13 @@ STEPS = (
     ("shoot", "14_quick_options_pt"),
     ("tab", "describe"),
     ("shoot", "15_describe_pt"),
+    ("quick", {"opponents": 3, "size": "custom", "cells": 300, "seed": QUICK_SEED}),
+    ("shoot", "16_quick_custom_size_pt"),
+    ("tab", "options"),
+    ("shoot", "17_options_custom_size_pt"),
+    ("language", "en"),
+    ("quick", {"opponents": 1, "size": "large", "seed": QUICK_SEED}),
+    ("shoot", "18_quick_large"),
 )
 
 
@@ -160,6 +167,9 @@ def do_step(app, out: Path, action: str, value) -> None:
     elif action == "quick":
         app._show_tab("quick")
         app.opponents_seg._click(value["opponents"])
+        app.quick_size_seg._click(value.get("size", "random"))
+        if "cells" in value:
+            app.quick_cells_var.set(str(value["cells"]))
         app._generate(quick_seed=value["seed"])
     elif action == "options":
         app._show_tab("options")

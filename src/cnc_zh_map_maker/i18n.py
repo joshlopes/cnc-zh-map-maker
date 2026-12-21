@@ -42,6 +42,10 @@ _EN = {
     ),
     "quick.opponents": "Opponents",
     "quick.players": "A map for {players} players",
+    "quick.players_cells": "A map for {players} players, {width} x {height} cells",
+    "quick.players_custom": "A map for {players} players, {width} x {height} cells (from {low} to {high})",
+    "unit.cells": "cells",
+    "quick.size": "Size",
     "quick.after": (
         "Then press Install to Game. The Options tab shows what was chosen: change what you "
         "want there and generate again."
@@ -68,6 +72,7 @@ _EN = {
     # Options tab: hints and notes
     "hint.name_empty": "empty: {name}",
     "hint.size_cells": "{width} x {height} cells",
+    "hint.size_custom": "{low} to {high} cells",
     "hint.layout_players": "2 or 4 players only",
     "hint.supplies": "docks and derricks for each player",
     "hint.seed": "another number, another variation",
@@ -90,9 +95,11 @@ _EN = {
     "value.time.afternoon": "Afternoon",
     "value.time.evening": "Evening",
     "value.time.night": "Night",
+    "value.size.random": "Random",
     "value.size.small": "Small",
     "value.size.medium": "Medium",
     "value.size.large": "Large",
+    "value.size.custom": "Custom",
     "value.layout.auto": "Auto",
     "value.layout.corners": "Corners",
     "value.layout.sides": "Sides",
@@ -267,6 +274,10 @@ _PT = {
     ),
     "quick.opponents": "Adversários",
     "quick.players": "Um mapa para {players} jogadores",
+    "quick.players_cells": "Um mapa para {players} jogadores, {width} x {height} células",
+    "quick.players_custom": "Um mapa para {players} jogadores, {width} x {height} células (de {low} a {high})",
+    "unit.cells": "células",
+    "quick.size": "Tamanho",
     "quick.after": (
         "Depois prima Instalar no jogo. O separador Opções mostra o que foi escolhido: altere "
         "aí o que quiser e gere de novo."
@@ -293,6 +304,7 @@ _PT = {
     # Separador Opções: dicas e notas
     "hint.name_empty": "vazio: {name}",
     "hint.size_cells": "{width} x {height} células",
+    "hint.size_custom": "de {low} a {high}",
     "hint.layout_players": "só com 2 ou 4 jogadores",
     "hint.supplies": "docas e torres por jogador",
     "hint.seed": "outro número, outra variação",
@@ -315,9 +327,11 @@ _PT = {
     "value.time.afternoon": "Tarde",
     "value.time.evening": "Entardecer",
     "value.time.night": "Noite",
+    "value.size.random": "Aleatório",
     "value.size.small": "Pequeno",
     "value.size.medium": "Médio",
     "value.size.large": "Grande",
+    "value.size.custom": "Personalizado",
     "value.layout.auto": "Auto",
     "value.layout.corners": "Cantos",
     "value.layout.sides": "Lados",

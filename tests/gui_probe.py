@@ -93,6 +93,10 @@ def state(app) -> dict:
             str(button["state"]) for button in (app.generate_btn, app.quick_btn, app.install_btn, app.save_btn)
         ],
         "opponents": app.opponents_seg.get(),
+        "quick_size": app.quick_size_seg.get(),
+        "quick_cells": app.quick_cells_var.get(),
+        "quick_cells_shown": bool(app.quick_cells_box.winfo_manager()),
+        "cells_shown": bool(app.cells_box.winfo_manager()),
         "form": app._read_options().to_dict(),
         "description": app.desc_text.get("1.0", "end").strip(),
         "map": app.current_map_name,
@@ -166,9 +170,10 @@ def first(home: Path) -> dict:
     asked: list = []
     random_options = gui.random_options
 
-    def recording_options(players, seed=None, language="en", taken=()):
-        asked.append({"players": players, "seed": seed, "language": language, "taken": list(taken)})
-        return random_options(players, seed=seed, language=language, taken=taken)
+    def recording_options(players, seed=None, language="en", taken=(), size=None, cells=0):
+        asked.append({"players": players, "seed": seed, "language": language, "taken": list(taken), "size": size,
+                      "cells": cells})
+        return random_options(players, seed=seed, language=language, taken=taken, size=size, cells=cells)
 
     gui.random_options = recording_options
 
@@ -277,6 +282,41 @@ def first(home: Path) -> dict:
     wait_for_map(app)
     report["last"] = state(app)
     report["last"]["config"] = read_config()
+
+    # The Quick tab with a size: the map has that size, and the next start shows the choice.
+    app._show_tab("quick")
+    app.quick_size_seg._click("small")
+    report["small_hint"] = str(app.quick_hint["text"])
+    app._generate(quick_seed=QUICK_SEED + 2)
+    wait_for_map(app)
+    report["small"] = state(app)
+    report["small"]["config"] = read_config()
+    hm = app.current_map.height_map
+    report["small"]["cells"] = [hm.playable_width, hm.playable_height]
+    app.quick_size_seg._click("random")
+    report["random_hint"] = str(app.quick_hint["text"])
+
+    # A custom size: the side that a person types, moved into the range of the players.
+    app.quick_size_seg._click("custom")
+    app.quick_cells_var.set("90")
+    report["custom_low_hint"] = str(app.quick_hint["text"])
+    app.quick_cells_var.set("333")
+    app._generate(quick_seed=QUICK_SEED + 3)
+    wait_for_map(app)
+    report["custom"] = state(app)
+    report["custom"]["config"] = read_config()
+    hm = app.current_map.height_map
+    report["custom"]["cells"] = [hm.playable_width, hm.playable_height]
+    report["custom"]["size_hint"] = str(app.size_hint["text"])
+    # The Options tab with a custom side.
+    app._show_tab("options")
+    report["custom"]["options_seg"] = app.size_seg.get()
+    report["custom"]["options_cells"] = app.cells_var.get()
+    app.cells_var.set("480")
+    report["custom"]["typed"] = app._read_options().to_dict()
+    report["custom"]["typed_hint"] = str(app.size_hint["text"])
+    app.size_seg._click("large")
+    report["custom"]["large"] = [app._read_options().cells, bool(app.cells_box.winfo_manager())]
 
     # The form can show each choice of the Quick tab: no choice changes on the way to the Options tab.
     report["lost"] = []

@@ -392,7 +392,7 @@ def test_a_quick_generate_makes_a_map_and_fills_the_options_tab(window):
     first = window["first"]
     quick = first["quick"]
 
-    assert first["asked"][0] == {"players": OPPONENTS + 1, "seed": QUICK_SEED, "language": "en", "taken": []}
+    assert first["asked"][0] == {"players": OPPONENTS + 1, "seed": QUICK_SEED, "language": "en", "taken": [], "size": "random", "cells": 0}
     # The form of the Options tab shows what the program chose: the seed and the name too.
     assert quick["form"] == quick["chosen"]
     assert quick["form"]["players"] == OPPONENTS + 1 == quick["players"]
@@ -480,8 +480,66 @@ def test_the_next_start_shows_the_last_choices(window):
     # The last map came from the Options tab. The window starts on the Quick tab each time.
     assert first["last"]["tab"] == "options" and second["start"]["tab"] == "quick"
     assert second["start"]["opponents"] == OPPONENTS
-    assert second["start"]["form"] == first["last"]["form"] == first["last"]["config"]["options"]
+    assert first["last"]["form"] == first["last"]["config"]["options"]
+    # After it, the Quick tab made two more maps; the last one had a custom side.
+    assert second["start"]["form"] == first["custom"]["form"] == first["custom"]["config"]["options"]
     assert second["start"]["map"] == ""
+
+
+def test_the_quick_tab_makes_a_map_of_the_chosen_size(window):
+    first, second = window["first"], window["second"]
+    small = first["small"]
+
+    assert first["quick"]["quick_size"] == "random"
+    assert first["asked"][-2] == {
+        "players": OPPONENTS + 1, "seed": QUICK_SEED + 2, "language": "pt", "taken": [first["quick_pt"]["map"]],
+        "size": "small", "cells": 0,
+    }
+    width, height = gui.scaled_size(OPPONENTS + 1, gui.SIZE_WORDS["small"])
+    assert small["cells"] == [width, height] and small["form"]["size"] == "small"
+    assert first["small_hint"] == text("pt", "quick.players_cells", players=OPPONENTS + 1, width=width, height=height)
+    assert first["random_hint"] == text("pt", "quick.players", players=OPPONENTS + 1)
+    assert small["config"]["quick_size"] == "small"
+    assert small["quick_cells_shown"] is False and small["cells_shown"] is False
+
+
+def test_the_quick_tab_makes_a_map_with_the_side_that_a_person_types(window):
+    first, second = window["first"], window["second"]
+    custom = first["custom"]
+    players = OPPONENTS + 1
+    low, high = gui.cell_range(players)
+
+    # A side under the range: the hint says the side that the map gets.
+    assert first["custom_low_hint"] == text(
+        "pt", "quick.players_custom", players=players, width=low, height=low, low=low, high=high)
+    assert first["asked"][-1]["size"] == "custom" and first["asked"][-1]["cells"] == 333
+    assert custom["cells"] == [333, 333] and custom["form"]["cells"] == 333
+    assert custom["quick_cells_shown"] is True
+    assert custom["config"]["quick_size"] == "custom" and custom["config"]["quick_cells"] == 333
+    # The Options tab shows the side, and a person can type another one.
+    assert custom["options_seg"] == "custom" and custom["options_cells"] == "333" and custom["cells_shown"]
+    assert custom["typed"]["cells"] == 480
+    assert custom["typed_hint"] == text("pt", "hint.size_custom", low=low, high=high)
+    assert custom["large"] == [0, False]
+    # The next start shows the last choice of the Quick tab.
+    assert second["start"]["quick_size"] == "custom" and second["start"]["quick_cells"] == "333"
+    assert second["start"]["quick_cells_shown"] is True
+
+
+def test_a_side_in_cells_comes_from_the_config_and_the_box():
+    assert gui.start_quick_cells({}) == gui.DEFAULT_CELLS
+    assert gui.start_quick_cells({"quick_cells": 320}) == 320
+    for bad in (0, -5, True, "300", 5000):
+        assert gui.start_quick_cells({"quick_cells": bad}) == gui.DEFAULT_CELLS
+    assert gui.read_cells("320") == 320 and gui.read_cells("") == gui.read_cells("0") == gui.DEFAULT_CELLS
+
+
+def test_the_quick_size_comes_from_the_config():
+    assert gui.QUICK_SIZES == ("random", "small", "medium", "large", "custom")
+    assert gui.start_quick_size({}) == "random"
+    assert gui.start_quick_size({"quick_size": "large"}) == "large"
+    for bad in ("huge", 3, None, ["small"]):
+        assert gui.start_quick_size({"quick_size": bad}) == "random"
 
 
 def test_the_quick_tab_asks_for_a_name_in_the_language_of_the_window(window):
@@ -489,8 +547,8 @@ def test_the_quick_tab_asks_for_a_name_in_the_language_of_the_window(window):
     quick = first["quick_pt"]
 
     assert first["asked"][:2] == [
-        {"players": OPPONENTS + 1, "seed": QUICK_SEED, "language": "en", "taken": []},
-        {"players": OPPONENTS + 1, "seed": QUICK_SEED + 1, "language": "pt", "taken": []},
+        {"players": OPPONENTS + 1, "seed": QUICK_SEED, "language": "en", "taken": [], "size": "random", "cells": 0},
+        {"players": OPPONENTS + 1, "seed": QUICK_SEED + 1, "language": "pt", "taken": [], "size": "random", "cells": 0},
     ]
     assert quick["form"]["seed"] == QUICK_SEED + 1 and quick["players"] == OPPONENTS + 1
     assert quick["status"] == text("pt", "status.created", name=quick["map"])
@@ -502,7 +560,7 @@ def test_the_quick_tab_does_not_take_the_name_of_an_installed_map(window):
 
     # The same seed gives the same name, but the map with that name is in the maps folder now.
     assert first["asked"][2] == {
-        "players": OPPONENTS + 1, "seed": QUICK_SEED + 1, "language": "pt", "taken": [installed],
+        "players": OPPONENTS + 1, "seed": QUICK_SEED + 1, "language": "pt", "taken": [installed], "size": "random", "cells": 0,
     }
     assert first["next_name"] not in ("", installed)
 

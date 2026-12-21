@@ -3,8 +3,8 @@
 Layout: header / body / action footer. The body has the map form on the left
 and the preview on the right. The form has three tabs:
 
-- Quick: a person gives the number of opponents. The program chooses all
-  other things at random. No AI.
+- Quick: a person gives the number of opponents and, if they want, the size.
+  The program chooses all other things at random. No AI.
 - Options: a person picks players, theme, terrain and objects. No AI.
 - Describe in words: keywords set the options; with an API key, Claude
   designs the map.
@@ -47,6 +47,8 @@ from cnc_zh_map_maker.generator import (
     REPAIRS,
     SIZE_WORDS,
     SIZES,
+    cell_range,
+    valid_cells,
     TIMES,
     TREE_AMOUNTS,
     GeneratedMap,
@@ -173,6 +175,31 @@ def start_opponents(config: dict) -> int:
     """The number of opponents of the Quick tab at the start."""
     saved = config.get("opponents")
     return saved if isinstance(saved, int) and not isinstance(saved, bool) and 1 <= saved <= MAX_OPPONENTS else 1
+
+
+# The sizes of the form: "custom" gives a square map with a side in cells.
+FORM_SIZES = tuple(SIZES) + ("custom",)
+# The sizes of the Quick tab: "random" lets chance choose the size.
+QUICK_SIZES = ("random",) + FORM_SIZES
+# The side of a custom map before a person types one.
+DEFAULT_CELLS = 250
+
+
+def start_quick_size(config: dict) -> str:
+    """The size of the Quick tab at the start."""
+    saved = config.get("quick_size")
+    return saved if isinstance(saved, str) and saved in QUICK_SIZES else "random"
+
+
+def start_quick_cells(config: dict) -> int:
+    """The side of a custom map of the Quick tab at the start."""
+    saved = config.get("quick_cells")
+    return saved if isinstance(saved, int) and not isinstance(saved, bool) and 1 <= saved <= 999 else DEFAULT_CELLS
+
+
+def read_cells(text: str) -> int:
+    """The side that a person typed. Empty gives the default side."""
+    return int(text) if text.isdecimal() and int(text) > 0 else DEFAULT_CELLS
 
 
 def value_label(group: str, value: object) -> str:
@@ -659,20 +686,24 @@ class MapMakerApp:
         entry.bind("<FocusOut>", lambda _: holder.config(highlightbackground=c["border"]))
         return entry
 
+    def _cells_check(self) -> str:
+        """A check for a box that takes a side in cells: up to three digits."""
+        return self.root.register(lambda text: text == "" or (text.isdecimal() and len(text) <= 3))
+
     def _build_quick(self, frame):
-        """The Quick tab: the number of opponents and one button."""
+        """The Quick tab: the number of opponents, the size and one button."""
         c = COLORS
         # The note about the next step sits at the bottom of the card.
         self._tr(tk.Label(frame, font=FONT_SMALL, fg=c["text_mute"], bg=c["surface"],
                           wraplength=540, justify="left"), "quick.after").pack(side="bottom", anchor="w", pady=(0, 2))
 
         self._tr(tk.Label(frame, anchor="w", font=FONT_TITLE, fg=c["text"], bg=c["surface"]),
-                 "quick.title").pack(anchor="w", pady=(20, 8))
+                 "quick.title").pack(anchor="w", pady=(14, 6))
         self._tr(tk.Label(frame, font=FONT_BODY, fg=c["text_dim"], bg=c["surface"],
                           wraplength=540, justify="left"), "quick.intro").pack(anchor="w")
 
         self._tr(tk.Label(frame, anchor="w", font=FONT_HEADING, fg=c["text"], bg=c["surface"]),
-                 "quick.opponents").pack(anchor="w", pady=(34, 10))
+                 "quick.opponents").pack(anchor="w", pady=(24, 8))
         self.opponents_seg = Segmented(
             frame, list(range(1, MAX_OPPONENTS + 1)), start_opponents(self.config),
             self._on_opponents_changed, font=FONT_CHOICE, padx=18, pady=9,
@@ -680,6 +711,24 @@ class MapMakerApp:
         self.opponents_seg.pack(anchor="w")
         self.quick_hint = tk.Label(frame, anchor="w", font=FONT_SMALL, fg=c["text_mute"], bg=c["surface"])
         self.quick_hint.pack(anchor="w", pady=(8, 0))
+
+        self._tr(tk.Label(frame, anchor="w", font=FONT_HEADING, fg=c["text"], bg=c["surface"]),
+                 "quick.size").pack(anchor="w", pady=(18, 8))
+        # Five sizes: less room on each side of a text than for the opponents.
+        self.quick_size_seg = Segmented(
+            frame, QUICK_SIZES, start_quick_size(self.config), self._on_opponents_changed,
+            labels=_labels("size", QUICK_SIZES), font=FONT_CHOICE, padx=11, pady=9,
+        )
+        self._choices.append((self.quick_size_seg, "size", QUICK_SIZES))
+        self.quick_size_seg.pack(anchor="w")
+        self.quick_cells_var = tk.StringVar(value=str(start_quick_cells(self.config)))
+        self.quick_cells_var.trace_add("write", lambda *_: self._on_opponents_changed())
+        # The box for the side shows only for a custom size, on a line of its own.
+        self.quick_cells_box = tk.Frame(frame, bg=c["surface"])
+        self._entry(self.quick_cells_box, self.quick_cells_var, 5,
+                    validate="key", validatecommand=(self._cells_check(), "%P"))
+        self._tr(tk.Label(self.quick_cells_box, font=FONT_BODY, fg=c["text_dim"], bg=c["surface"]),
+                 "unit.cells").pack(side="left", padx=(6, 0))
 
         # The same work as the Generate button of the footer, where a person
         # looks first. _set_generating gives both buttons their text.
@@ -692,12 +741,12 @@ class MapMakerApp:
             relief="flat", bd=0, highlightthickness=0, cursor="hand2",
             padx=52, pady=16,
         )
-        self.quick_btn.pack(anchor="w", pady=(34, 0))
+        self.quick_btn.pack(anchor="w", pady=(26, 0))
 
         # What the map on the screen holds. Empty until there is a map.
         self.quick_result = tk.Label(frame, anchor="w", font=FONT_SMALL, fg=c["success"], bg=c["surface"],
                                      wraplength=540, justify="left")
-        self.quick_result.pack(anchor="w", pady=(22, 0))
+        self.quick_result.pack(anchor="w", pady=(16, 0))
 
     def _build_options(self, frame):
         c = COLORS
@@ -723,8 +772,13 @@ class MapMakerApp:
         self.time_seg.pack(side="left")
 
         row = self._row(frame, "row.size")
-        self.size_seg = self._choice(row, "size", SIZES, defaults.size, changed)
+        self.size_seg = self._choice(row, "size", FORM_SIZES, defaults.size, changed)
         self.size_seg.pack(side="left")
+        self.cells_var = tk.StringVar(value=str(DEFAULT_CELLS))
+        self.cells_var.trace_add("write", lambda *_: changed())
+        # The box for the side shows only for a custom size.
+        self.cells_box = tk.Frame(row, bg=c["surface"])
+        self._entry(self.cells_box, self.cells_var, 3, validate="key", validatecommand=(self._cells_check(), "%P"))
         self.size_hint = self._hint(row)
 
         row = self._row(frame, "row.layout")
@@ -900,12 +954,14 @@ class MapMakerApp:
     def _read_options(self) -> MapOptions:
         """The choices of the form."""
         switches = self.landscape_seg.get() | self.feature_seg.get()
+        size = self.size_seg.get()
         return MapOptions(
             name=self.name_var.get().strip(),
             players=self.players_seg.get(),
             theme=self.theme_seg.get(),
             time_of_day=self.time_seg.get(),
-            size=self.size_seg.get(),
+            size=size if size in SIZES else "medium",
+            cells=read_cells(self.cells_var.get()) if size == "custom" else 0,
             layout=self.layout_seg.get(),
             ground=self.ground_seg.get(),
             middle=self.middle_seg.get(),
@@ -924,7 +980,9 @@ class MapMakerApp:
         self.players_seg.set(options.players)
         self.theme_seg.set(options.theme)
         self.time_seg.set(options.time_of_day)
-        self.size_seg.set(options.size)
+        self.size_seg.set("custom" if options.cells else options.size)
+        if options.cells:
+            self.cells_var.set(str(options.cells))
         self.layout_seg.set(options.layout)
         self.ground_seg.set(options.ground)
         self.middle_seg.set(options.middle)
@@ -953,8 +1011,15 @@ class MapMakerApp:
         options = self._read_options()
         self.name_hint.config(
             text="" if options.name else t("hint.name_empty", name=auto_name(options, get_language())))
-        width, height = scaled_size(players, SIZE_WORDS[options.size])
-        self.size_hint.config(text=t("hint.size_cells", width=width, height=height))
+        custom = self.size_seg.get() == "custom"
+        self._show_box(self.cells_box, custom, side="left", padx=(10, 0), before=self.size_hint)
+        if custom:
+            low, high = cell_range(players)
+            side = valid_cells(players, options.cells)
+            self.size_hint.config(text=t("hint.size_custom", low=low, high=high))
+        else:
+            width, height = scaled_size(players, SIZE_WORDS[options.size])
+            self.size_hint.config(text=t("hint.size_cells", width=width, height=height))
         if by_person and self._generating:
             self._edited_while_generating = True
         if by_person and self.current_map is not None and self.tab == "options":
@@ -963,8 +1028,30 @@ class MapMakerApp:
     def _new_seed(self):
         self.seed_var.set(str(random.randint(1, 99999)))
 
+    @staticmethod
+    def _show_box(box: tk.Frame, show: bool, **place) -> None:
+        """Show or hide the box for the side of a custom map. ``place`` holds the options of pack."""
+        if show and not box.winfo_manager():
+            box.pack(**place)
+        elif not show and box.winfo_manager():
+            box.pack_forget()
+
     def _on_opponents_changed(self) -> None:
-        self.quick_hint.config(text=t("quick.players", players=self.opponents_seg.get() + 1))
+        """The hint of the Quick tab: the number of players and the size."""
+        players = self.opponents_seg.get() + 1
+        size = self.quick_size_seg.get()
+        if hasattr(self, "quick_btn"):
+            self._show_box(self.quick_cells_box, size == "custom", anchor="w", pady=(10, 0), before=self.quick_btn)
+        if size == "custom":
+            low, high = cell_range(players)
+            side = valid_cells(players, read_cells(self.quick_cells_var.get()))
+            self.quick_hint.config(text=t(
+                "quick.players_custom", players=players, width=side, height=side, low=low, high=high))
+        elif size in SIZE_WORDS:
+            width, height = scaled_size(players, SIZE_WORDS[size])
+            self.quick_hint.config(text=t("quick.players_cells", players=players, width=width, height=height))
+        else:
+            self.quick_hint.config(text=t("quick.players", players=players))
 
     def _quick_options(self, seed: Optional[int] = None) -> MapOptions:
         """Random choices for the number of opponents of the Quick tab.
@@ -975,6 +1062,8 @@ class MapMakerApp:
         """
         return random_options(
             self.opponents_seg.get() + 1, seed=seed, language=get_language(), taken=self._installed_names(),
+            size=self.quick_size_seg.get(),
+            cells=read_cells(self.quick_cells_var.get()) if self.quick_size_seg.get() == "custom" else 0,
         )
 
     def _installed_names(self) -> list:
@@ -1137,6 +1226,8 @@ class MapMakerApp:
         if job[0] == "options":
             self.config["options"] = job[1].to_dict()
         self.config["opponents"] = self.opponents_seg.get()
+        self.config["quick_size"] = self.quick_size_seg.get()
+        self.config["quick_cells"] = read_cells(self.quick_cells_var.get())
         self._save_config()
 
         self._pending_options = job[1] if job[0] == "options" else None
@@ -1549,6 +1640,7 @@ def self_test(out_dir: Path) -> dict:
         # The Quick tab: the program chooses, and the Options tab shows the choices.
         app._show_tab("quick")
         app.opponents_seg.set(SELF_TEST_OPPONENTS)
+        app.quick_size_seg.set("random")
         chosen = app._quick_options(SELF_TEST_QUICK_SEED)
         job = app._make_job(quick_seed=SELF_TEST_QUICK_SEED)
         _make_map_now(app, job)
