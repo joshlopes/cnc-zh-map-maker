@@ -198,6 +198,8 @@ _EN = {
     "dialog.error.title": "Generation Error",
     "dialog.no_folder.title": "Maps Folder Not Found",
     "dialog.no_folder.body": "Could not auto-detect the game's maps folder.\n\nBrowse for it?",
+    "dialog.replace.title": "Replace the map?",
+    "dialog.replace.body": "The maps folder already has a map named {name}. Replace it?",
     "dialog.installed.title": "Installed!",
     "dialog.installed.body": (
         "Map '{name}' has been installed.\n\nLocation: {path}\n\n"
@@ -423,6 +425,8 @@ _PT = {
     "dialog.error.title": "Erro ao gerar o mapa",
     "dialog.no_folder.title": "Pasta de mapas não encontrada",
     "dialog.no_folder.body": "Não foi possível encontrar a pasta de mapas do jogo.\n\nQuer procurá-la?",
+    "dialog.replace.title": "Substituir o mapa?",
+    "dialog.replace.body": "A pasta de mapas já tem um mapa chamado {name}. Substituir?",
     "dialog.installed.title": "Instalado!",
     "dialog.installed.body": (
         "O mapa '{name}' foi instalado.\n\nLocalização: {path}\n\n"

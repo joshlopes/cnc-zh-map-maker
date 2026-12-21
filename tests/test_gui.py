@@ -71,8 +71,9 @@ def test_self_test_makes_a_valid_map(tmp_path):
     assert report["players"] == 4
     assert report["errors"] == [] and report["warnings"] == [] and report["repairs"] == []
     assert report["form"] is True
-    assert (out / "Desert Pass 4P" / "Desert Pass 4P.map").is_file()
-    assert (out / "Desert Pass 4P" / "Desert Pass 4P.tga").is_file()
+    name = Path(report["map"]).stem
+    assert name and (out / name / f"{name}.map").is_file()
+    assert (out / name / f"{name}.tga").is_file()
 
     # The languages, and the Quick tab with a fixed seed.
     assert report["language"] in i18n.LANGUAGES and report["languages"] == list(i18n.LANGUAGES)

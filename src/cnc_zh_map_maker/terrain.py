@@ -39,6 +39,29 @@ TILE_OFFSET = 8
 ATLAS_TILES_PER_ROW = TEXTURE_WIDTH // (TILE_PIXEL_EXTENT + TILE_OFFSET)  # 28
 
 
+def clip_segment(
+    ax: float, ay: float, bx: float, by: float, x_lo: float, y_lo: float, x_hi: float, y_hi: float,
+) -> tuple[float, float, float, float] | None:
+    """The part of the segment A-B inside the box, or None if it misses the box (Liang-Barsky)."""
+    t0, t1 = 0.0, 1.0
+    dx, dy = bx - ax, by - ay
+    for p, q in ((-dx, ax - x_lo), (dx, x_hi - ax), (-dy, ay - y_lo), (dy, y_hi - ay)):
+        if p == 0:
+            if q < 0:
+                return None
+            continue
+        r = q / p
+        if p < 0:
+            if r > t1:
+                return None
+            t0 = max(t0, r)
+        else:
+            if r < t0:
+                return None
+            t1 = min(t1, r)
+    return ax + dx * t0, ay + dy * t0, ax + dx * t1, ay + dy * t1
+
+
 def tile_index(tex: TextureClass, x: int, y: int) -> int:
     """Tile index of cell (x, y) painted with a texture.
 

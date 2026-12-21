@@ -1269,6 +1269,10 @@ class MapMakerApp:
             return
 
         try:
+            if (maps_folder / self.current_map_name).exists() and not messagebox.askyesno(
+                t("dialog.replace.title"), t("dialog.replace.body", name=self.current_map_name),
+            ):
+                return
             map_path = self.temp_dir / self.current_map_name / f"{self.current_map_name}.map"
             dest = install_map(map_path, maps_folder)
             self._set_status("status.installed", COLORS["success"], folder=dest.name)

@@ -246,6 +246,9 @@ def cmd_create(args: argparse.Namespace) -> int:
         spec = MapSpec.from_dict(data)
     else:
         # Options, with the keywords of a description as their first values.
+        if args.random and args.describe:
+            print("error: --random and --describe cannot be used together", file=sys.stderr)
+            return 2
         if args.random:
             options = random_options(args.players or 2, seed=args.seed, language=args.language)
         else:
@@ -263,7 +266,9 @@ def cmd_create(args: argparse.Namespace) -> int:
             options.roads = False
         if args.random:
             # The name fits the options as they are now.
-            options.name = random_name(options, random.Random(options.seed), args.language)
+            out_dir = Path(args.output)
+            taken = [p.name for p in out_dir.iterdir() if p.is_dir()] if out_dir.is_dir() else []
+            options.name = random_name(options, random.Random(options.seed), args.language, taken=taken)
         if size_word:
             options.size = size_word
         spec = spec_from_options(options, args.language)

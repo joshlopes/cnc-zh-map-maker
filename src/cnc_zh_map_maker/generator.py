@@ -932,10 +932,11 @@ class _Maker:
             for ring, (share, size) in enumerate(((0.5, 0.52), (0.72, 0.3))):
                 turn = shapes.uniform(0.0, TWO_PI)
                 waves = landscape.lobes(shapes, 1, 3, 0.26)
+                ring_height = top * shapes.uniform(0.75, 1.0)
                 x, y = fx + math.cos(turn) * radius * share, fy + math.sin(turn) * radius * share
                 for px, py, k in self._copies(x, y):
                     builder.add_mound(
-                        (px, py), radius * size, top * shapes.uniform(0.75, 1.0), waves=waves,
+                        (px, py), radius * size, ring_height, waves=waves,
                         turn=TWO_PI * k / self.order, rough=0.3, seed=seed + 1 + ring, impassable=True,
                     )
             return

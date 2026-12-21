@@ -534,12 +534,20 @@ def _reachable_region(
     ]
     for (ax, ay), (bx, by) in _bridges(map_file):
         # The cells under the deck, two cells to each side of its middle line.
-        steps = max(1, int(math.hypot(bx - ax, by - ay) * 2.0))
+        clipped = terrain.clip_segment(
+            ax + border, ay + border, bx + border, by + border, -3.0, -3.0, w + 2.0, hm.height + 2.0,
+        )
+        if clipped is None:
+            continue
+        ax2, ay2, bx2, by2 = clipped
+        steps = max(1, int(math.hypot(bx2 - ax2, by2 - ay2) * 2.0))
         for i in range(steps + 1):
-            cx = ax + (bx - ax) * i / steps + border
-            cy = ay + (by - ay) * i / steps + border
+            cx = ax2 + (bx2 - ax2) * i / steps
+            cy = ay2 + (by2 - ay2) * i / steps
             for y in range(max(0, int(cy) - 2), min(hm.height - 1, int(cy) + 2) + 1):
                 low, high = max(0, int(cx) - 2), min(w - 1, int(cx) + 2)
+                if high < low:
+                    continue
                 tight[y] &= ~(((1 << (high - low + 1)) - 1) << low)
 
     def blocked(x: int, y: int) -> bool:

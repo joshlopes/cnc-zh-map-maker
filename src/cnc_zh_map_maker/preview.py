@@ -15,6 +15,7 @@ import zlib
 from pathlib import Path
 
 from cnc_zh_map_maker import terrain
+from cnc_zh_map_maker.terrain import clip_segment
 from cnc_zh_map_maker.data_model import MAP_HEIGHT_SCALE, MAP_XY_FACTOR, ObjectFlags
 from cnc_zh_map_maker.map_file import MapFile
 
@@ -150,6 +151,10 @@ def render_preview(
         if first.flags & ObjectFlags.ROAD_POINT1 and second.flags & ObjectFlags.ROAD_POINT2:
             colour = road_colour(first.name)
             (ax, ay), (bx, by) = pixel(first.x, first.y), pixel(second.x, second.y)
+            clipped = clip_segment(ax, ay, bx, by, -1.0, -1.0, size + 1.0, size + 1.0)
+            if clipped is None:
+                continue
+            ax, ay, bx, by = clipped
             steps = int(max(abs(bx - ax), abs(by - ay)) * 2) + 1
             for k in range(steps + 1):
                 t = k / steps
