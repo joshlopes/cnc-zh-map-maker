@@ -144,3 +144,50 @@ def test_an_unknown_choice_stops_the_command(capsys):
         main(["create", "Lava", "--theme", "lava"])
     assert stop.value.code == 2
     assert "invalid choice: 'lava'" in capsys.readouterr().err
+
+
+def test_create_with_the_landscape_options(tmp_path, capsys):
+    arguments = [
+        "create", "Island", "--players", "4", "--edge", "sea", "--middle", "lake", "--river", "--lakes",
+        "--mountains", "--no-roads", "--print-spec", "-o", str(tmp_path),
+    ]
+    assert main(arguments) == 0
+    out = capsys.readouterr().out
+    spec = json.loads(out[: out.rindex("}") + 1])
+    assert (spec["edge"], spec["roads"]) == ("sea", False)
+    kinds = {feature["type"] for feature in spec["features"]}
+    assert {"lake", "river"} <= kinds and kinds & {"mountains", "peak"}
+    map_file = MapFile.from_file(tmp_path / "Island" / "Island.map")
+    assert any(trigger.is_water for trigger in map_file.polygon_triggers)
+    assert not any(obj.is_road_or_bridge for obj in map_file.objects)
+    assert "repair:" not in out
+
+
+def test_create_a_map_by_chance(tmp_path, capsys):
+    """Only the number of players is given: chance makes the other choices."""
+    assert main(["create", "--random", "--players", "4", "--seed", "7", "-o", str(tmp_path / "en")]) == 0
+    assert main(["create", "--random", "--players", "4", "--seed", "7", "-o", str(tmp_path / "again")]) == 0
+    assert main(["create", "--random", "--players", "4", "--seed", "7", "--language", "pt", "-o", str(tmp_path / "pt")]) == 0
+    out = capsys.readouterr().out
+    assert "repair:" not in out and "warning" not in out and "error" not in out
+    english, again, portuguese = (
+        next((tmp_path / folder).iterdir()).name for folder in ("en", "again", "pt")
+    )
+    assert english == again and english.endswith("4P") and portuguese.endswith("4P") and english != portuguese
+    first = (tmp_path / "en" / english / f"{english}.map").read_bytes()
+    assert first == (tmp_path / "again" / english / f"{english}.map").read_bytes()
+    assert MapFile.from_bytes(first).num_start_positions == 4
+
+
+def test_an_option_wins_over_chance(tmp_path, capsys):
+    arguments = ["create", "--random", "--players", "3", "--seed", "8", "--theme", "snow", "--edge", "sea", "--print-spec"]
+    assert main(arguments + ["-o", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    spec = json.loads(out[: out.rindex("}") + 1])
+    assert (spec["players"], spec["theme"], spec["edge"], spec["seed"]) == (3, "snow", "sea", 8)
+
+
+def test_chance_cannot_change_a_spec_file(tmp_path, capsys):
+    (tmp_path / "spec.json").write_text("{}", encoding="utf-8")
+    assert main(["create", "Mix", "--spec", str(tmp_path / "spec.json"), "--random", "--river", "-o", str(tmp_path)]) == 2
+    assert "--random, --river cannot change a spec from --spec" in capsys.readouterr().err

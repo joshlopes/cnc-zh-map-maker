@@ -1,10 +1,12 @@
 """Take screenshots of the GUI in its main states.
 
     python tools/gui_screenshots.py <output folder>
+    python tools/gui_screenshots.py --list        # the names of the pictures; opens no window
 
-The script starts the real window with an empty config file, so no API key
-and no personal folder shows in a picture. It sets options, makes maps and
-saves one PNG for each state.
+The script starts the real window with a config file of its own, so no API
+key and no personal folder shows in a picture. It sets options, makes maps,
+changes the language and saves one PNG for each state. ``STEPS`` is the list
+of the states; add a step there for a new state.
 
 Linux (the look is close to Windows, where the program is used). This is how
 the pictures in docs/screenshots/ui/gui are made:
@@ -24,6 +26,7 @@ its own window from Quartz, which needs no screen recording permission.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -33,7 +36,71 @@ from pathlib import Path
 
 from cnc_zh_map_maker import gui
 
-WIDTH, HEIGHT = 1040, 830
+WIDTH, HEIGHT = gui.WINDOW_SIZE
+
+# The Quick tab chooses at random. A seed makes the pictures the same each time.
+QUICK_SEED = 11
+QUICK_SEED_PT = 23
+
+# What the script does, in order: (action, value). The window starts in
+# English on the Quick tab, with no map. The actions:
+#   shoot          save a picture with this name
+#   language       click a language in the header: "en" or "pt"
+#   tab            show a tab: "quick", "options" or "describe"
+#   quick          on the Quick tab, choose the opponents and generate with a seed
+#   options        put these choices in the form of the Options tab
+#   generate       press Generate Map on the tab that shows
+#   click_players  click a number of players on the Options tab
+#   describe       type this text on the Describe tab
+#   api_key        put this text in the field of the API key
+#   window         give the window this size
+STEPS = (
+    ("shoot", "01_quick_start"),
+    ("language", "pt"),
+    ("shoot", "02_quick_start_pt"),
+    ("language", "en"),
+    ("tab", "options"),
+    ("shoot", "03_start_options"),
+    ("quick", {"opponents": 3, "seed": QUICK_SEED}),
+    ("shoot", "04_quick_generated"),
+    ("tab", "options"),
+    ("shoot", "05_quick_options"),
+    ("options", {"players": 4, "theme": "desert", "middle": "plateau", "chokepoints": True, "village": True}),
+    ("generate", None),
+    ("shoot", "06_options_4p_desert_plateau"),
+    ("options", {"players": 2, "theme": "snow", "time_of_day": "night", "layout": "sides", "ground": "hilly",
+                 "middle": "valley", "forests": True, "trees": "many", "seed": 7}),
+    ("generate", None),
+    ("shoot", "07_options_2p_snow_valley_night"),
+    ("options", {"name": "Big City", "players": 8, "theme": "urban", "size": "large", "middle": "open",
+                 "rocks": True, "village": True, "supplies": 3, "oil": 2}),
+    ("generate", None),
+    ("shoot", "08_options_8p_urban_large"),
+    ("click_players", 3),
+    ("shoot", "09_options_changed"),
+    ("describe", "4p snow mountains with chokepoints"),
+    ("generate", None),
+    ("shoot", "10_describe_keyword_mode"),
+    ("api_key", "sk-ant-example-key-not-real"),
+    ("shoot", "11_describe_ai_mode"),
+    ("api_key", ""),
+    ("tab", "options"),
+    ("window", (980, 600)),
+    ("shoot", "12_small_window"),
+    ("window", (WIDTH, HEIGHT)),
+    ("language", "pt"),
+    ("quick", {"opponents": 5, "seed": QUICK_SEED_PT}),
+    ("shoot", "13_quick_generated_pt"),
+    ("tab", "options"),
+    ("shoot", "14_quick_options_pt"),
+    ("tab", "describe"),
+    ("shoot", "15_describe_pt"),
+)
+
+
+def picture_names() -> list[str]:
+    """The names of the pictures, in the order in which the script makes them."""
+    return [value for action, value in STEPS if action == "shoot"]
 
 
 def capture(root, path: Path) -> None:
@@ -78,10 +145,52 @@ def _capture_quartz(path: Path) -> None:
         raise RuntimeError(f"cannot write {path}")
 
 
+def do_step(app, out: Path, action: str, value) -> None:
+    """Do one step of STEPS in the window."""
+    root = app.root
+    if action == "shoot":
+        path = out / f"{value}.png"
+        root.update()            # draw what the last step changed
+        capture(root, path)
+        print(f"wrote {path}", flush=True)
+    elif action == "language":
+        app.language_seg._click(value)                 # what a click of a person does
+    elif action == "tab":
+        app._show_tab(value)
+    elif action == "quick":
+        app._show_tab("quick")
+        app.opponents_seg._click(value["opponents"])
+        app._generate(quick_seed=value["seed"])
+    elif action == "options":
+        app._show_tab("options")
+        app._apply_options(gui.MapOptions(**value))
+    elif action == "generate":
+        app._generate()
+    elif action == "click_players":
+        app._show_tab("options")
+        app.players_seg._click(value)
+    elif action == "describe":
+        app._show_tab("describe")
+        app.desc_text.delete("1.0", "end")
+        app.desc_text.insert("1.0", value)
+    elif action == "api_key":
+        app.api_key_var.set(value)
+    elif action == "window":
+        root.geometry(f"{value[0]}x{value[1]}+40+40")
+    else:
+        raise ValueError(f"unknown step: {action}")
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--list"]:
+        print("\n".join(picture_names()))
+        return 0
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "docs/screenshots/ui/gui")
     out.mkdir(parents=True, exist_ok=True)
+    # A config file of this run: the window starts in English, whatever the
+    # language of this machine is, and nothing of a person is read or changed.
     gui.CONFIG_FILE = Path(tempfile.mkdtemp(prefix="zhgui_")) / "config.json"
+    gui.CONFIG_FILE.write_text(json.dumps({"language": "en"}), encoding="utf-8")
     # The pictures must not show a folder of the person who runs the script.
     gui.get_zh_maps_folder = lambda: None
 
@@ -90,80 +199,22 @@ def main() -> int:
     root.geometry(f"{WIDTH}x{HEIGHT}+40+40")
     root.attributes("-topmost", True)
     failures: list[str] = []
-
-    def shoot(name: str):
-        def step() -> None:
-            path = out / f"{name}.png"
-            root.update()            # draw what the last step changed
-            capture(root, path)
-            print(f"wrote {path}", flush=True)
-        return step
-
-    def options(**choices):
-        def step() -> None:
-            app._show_tab("options")
-            app._apply_options(gui.MapOptions(**choices))
-        return step
-
-    def describe(description: str):
-        def step() -> None:
-            app._show_tab("describe")
-            app.desc_text.delete("1.0", "end")
-            app.desc_text.insert("1.0", description)
-        return step
-
-    def generate() -> None:
-        app._generate()
-
-    def pick_three_players() -> None:
-        app._show_tab("options")
-        app.players_seg._click(3)          # what a click of a person does
-
-    def set_key() -> None:
-        app.api_key_var.set("sk-ant-example-key-not-real")
-
-    def small_window() -> None:
-        app._show_tab("options")
-        root.geometry("980x600+40+40")
-
-    steps = [
-        shoot("01_start_options"),
-        options(players=4, theme="desert", middle="plateau", chokepoints=True, village=True),
-        generate,
-        shoot("02_options_4p_desert_plateau"),
-        options(players=2, theme="snow", time_of_day="night", layout="sides", ground="hilly",
-                middle="valley", forests=True, trees="many", seed=7),
-        generate,
-        shoot("03_options_2p_snow_valley_night"),
-        options(name="Big City", players=8, theme="urban", size="large", middle="open",
-                rocks=True, village=True, supplies=3, oil=2),
-        generate,
-        shoot("04_options_8p_urban_large"),
-        pick_three_players,
-        shoot("05_options_changed"),
-        describe("4p snow mountains with chokepoints"),
-        generate,
-        shoot("06_describe_keyword_mode"),
-        set_key,
-        shoot("07_describe_ai_mode"),
-        small_window,
-        shoot("08_small_window"),
-    ]
+    steps = list(STEPS)
 
     def run_next() -> None:
         # Wait for a map that is still in the making, then let the window draw.
-        if str(app.generate_btn["state"]) == "disabled":
+        if app._generating:
             root.after(100, run_next)
             return
         if not steps:
             root.destroy()
             return
-        step = steps.pop(0)
+        action, value = steps.pop(0)
         try:
-            step()
+            do_step(app, out, action, value)
         except Exception as exc:  # keep going: one bad shot must not hide the others
-            failures.append(f"{getattr(step, '__name__', 'step')}: {exc}")
-            print(f"FAILED: {exc}", flush=True)
+            failures.append(f"{action} {value}: {exc}")
+            print(f"FAILED: {action} {value}: {exc}", flush=True)
         root.after(700, run_next)
 
     root.after(1200, run_next)

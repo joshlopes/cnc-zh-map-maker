@@ -112,10 +112,12 @@ jobs:
 
             ### Quick Start
             1. Download and run `ZH-Map-Maker.exe`
-            2. Choose the options: players, theme, size, terrain, supplies
+            2. Choose the number of opponents
             3. Click **Generate Map** → preview → **Install to Game**
 
-            The options need no AI and no network. The **Describe in words** tab is an extra: with an [Anthropic API key](https://console.anthropic.com/settings/keys) Claude designs the map from your text; without a key the app reads keywords in the text.
+            The app chooses the rest at random: theme, mountains, rivers, lakes, sea, roads and villages. Each click gives another map. The **Options** tab shows what was chosen; change what you want there. The window is in English and in Portuguese (the switch is at the top right).
+
+            These two tabs need no AI and no network. The **Describe in words** tab is an extra: with an [Anthropic API key](https://console.anthropic.com/settings/keys) Claude designs the map from your text; without a key the app reads keywords in the text.
           files: dist/ZH-Map-Maker.exe
           draft: false
           prerelease: false

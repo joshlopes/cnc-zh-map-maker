@@ -31,6 +31,7 @@ from cnc_zh_map_maker.data_model import (
     NUM_SOURCE_TILES,
     NUM_TEXTURE_CLASSES,
     BlendTileData,
+    ObjectFlags,
 )
 from cnc_zh_map_maker.map_file import MapFile
 
@@ -296,6 +297,7 @@ def _check_objects(map_file: MapFile, error, warning, sizes_ok: bool) -> None:
     teams = {team.name for team in map_file.sides.teams}
     waypoint_ids: dict[int, str] = {}
     unknown: dict[str, int] = {}
+    unknown_roads: dict[str, int] = {}
     outside = 0
     bad_owner: dict[str, int] = {}
     lo_x = -hm.border_size * MAP_XY_FACTOR
@@ -303,7 +305,22 @@ def _check_objects(map_file: MapFile, error, warning, sizes_ok: bool) -> None:
     hi_x = (hm.width - hm.border_size) * MAP_XY_FACTOR
     hi_y = (hm.height - hm.border_size) * MAP_XY_FACTOR
 
-    for obj in map_file.objects:
+    lone_roads = 0
+    lone_bridges = 0
+    objects = map_file.objects
+    for index, obj in enumerate(objects):
+        following = objects[index + 1].flags if index + 1 < len(objects) else 0
+        before = objects[index - 1].flags if index else 0
+        # W3DRoadBuffer::addMapObjects and W3DBridgeBuffer::loadBridges: the
+        # second point is the object that follows the first point.
+        if (obj.flags & ObjectFlags.ROAD_POINT1 and not following & ObjectFlags.ROAD_POINT2) or (
+            obj.flags & ObjectFlags.ROAD_POINT2 and not before & ObjectFlags.ROAD_POINT1
+        ):
+            lone_roads += 1
+        if (obj.flags & ObjectFlags.BRIDGE_POINT1 and not following & ObjectFlags.BRIDGE_POINT2) or (
+            obj.flags & ObjectFlags.BRIDGE_POINT2 and not before & ObjectFlags.BRIDGE_POINT1
+        ):
+            lone_bridges += 1
         if not all(math.isfinite(v) for v in (obj.x, obj.y, obj.z, obj.angle)):
             error("object-position", f"object {obj.name!r} has a position or angle that is not a number")
             continue
@@ -321,6 +338,8 @@ def _check_objects(map_file: MapFile, error, warning, sizes_ok: bool) -> None:
             waypoint_ids[wid] = obj.waypoint_name
             continue
         if obj.is_road_or_bridge:
+            if not is_known_object(obj.name):
+                unknown_roads[obj.name] = unknown_roads.get(obj.name, 0) + 1
             continue
         if not is_known_object(obj.name):
             unknown[obj.name] = unknown.get(obj.name, 0) + 1
@@ -336,6 +355,13 @@ def _check_objects(map_file: MapFile, error, warning, sizes_ok: bool) -> None:
         names = ", ".join(f"{name} ({count})" for name, count in sorted(unknown.items())[:12])
         more = "" if len(unknown) <= 12 else f" and {len(unknown) - 12} more"
         warning("object-unknown", f"object names not known from real maps, the game may skip them: {names}{more}")
+    if unknown_roads:
+        names = ", ".join(f"{name} ({count})" for name, count in sorted(unknown_roads.items())[:12])
+        warning("road-unknown", f"road or bridge names not known from real maps, the game may not show them: {names}")
+    if lone_roads:
+        warning("road-pair", f"{lone_roads} road points have no partner; the game skips them")
+    if lone_bridges:
+        warning("bridge-pair", f"{lone_bridges} bridge points have no partner; the game makes no bridge there")
     if outside:
         warning("object-outside", f"{outside} objects lie outside the height map")
     if bad_owner:
@@ -385,6 +411,9 @@ def _check_skirmish(map_file: MapFile, error, warning) -> None:
             "from map.str, and a missing-text marker if map.str does not define it",
         )
 
+    # The cells under the water of a water area. No ground unit crosses them.
+    water = terrain.underwater_cells(hm, map_file.polygon_triggers)
+
     starts = []
     for n in range(1, count + 1):
         obj = waypoints.get(f"Player_{n}_Start")
@@ -400,6 +429,7 @@ def _check_skirmish(map_file: MapFile, error, warning) -> None:
         # The command center needs flat ground that units can reach.
         radius = 4
         cliff_cells = 0
+        water_cells = 0
         low, high = 255, 0
         for y in range(max(0, gy - radius), min(hm.height - 1, gy + radius + 1)):
             for x in range(max(0, gx - radius), min(hm.width - 1, gx + radius + 1)):
@@ -407,8 +437,13 @@ def _check_skirmish(map_file: MapFile, error, warning) -> None:
                 low, high = min(low, value), max(high, value)
                 if terrain.get_cliff_bit(bt, hm.width, x, y):
                     cliff_cells += 1
+                elif water is not None and water[y * hm.width + x]:
+                    water_cells += 1
         if cliff_cells:
             warning("start-cliff", f"Player_{n}_Start has {cliff_cells} blocked cells next to it")
+        elif water_cells:
+            # BuildAssistant refuses a building on a water cell.
+            warning("start-water", f"Player_{n}_Start has {water_cells} cells under water next to it")
         elif high - low > 16:
             warning("start-slope", f"the ground at Player_{n}_Start is not flat ({(high - low) * 0.625:.1f} world units of slope)")
 
@@ -446,13 +481,13 @@ def _check_skirmish(map_file: MapFile, error, warning) -> None:
         warning("supply", "the map has no supply dock and no supply pile; players cannot earn money")
 
     if len(starts) >= 2:
-        region = _reachable_region(map_file, starts[0][1], starts[0][2])
+        region = _reachable_region(map_file, starts[0][1], starts[0][2], water)
         for n, gx, gy in starts[1:]:
             if not _near_region(region, hm.width, gx, gy):
                 warning(
                     "reach-start",
                     f"ground units have no way over land from Player_{starts[0][0]}_Start to Player_{n}_Start: "
-                    "cliff cells block it (the check does not count bridges)",
+                    "cliff cells or water block it (a bridge counts as a way)",
                 )
         lost = sum(1 for gx, gy in supplies if not _near_region(region, hm.width, gx, gy, reach=6))
         if supplies and lost == len(supplies):
@@ -465,11 +500,15 @@ def _check_skirmish(map_file: MapFile, error, warning) -> None:
             )
 
 
-def _reachable_region(map_file: MapFile, start_x: int, start_y: int) -> bytearray:
+def _reachable_region(
+    map_file: MapFile, start_x: int, start_y: int, water: bytearray | None = None,
+) -> bytearray:
     """Flood fill over the cells of the playable area that a vehicle can use.
 
     A vehicle is wider than one cell. So a cell counts only if no cell next
-    to it is a cliff: a way through must be 3 cells (30 world units) wide.
+    to it is a cliff or under water: a way through must be 3 cells (30 world
+    units) wide. ``water`` has 1 for each cell under water. The deck of a
+    bridge is a way.
     """
     hm = map_file.height_map
     bt = map_file.blend_tiles
@@ -482,11 +521,34 @@ def _reachable_region(map_file: MapFile, start_x: int, start_y: int) -> bytearra
 
     # One integer for each row: bit x is set if cell x is a cliff.
     rows = [int.from_bytes(state[y * row_bytes:(y + 1) * row_bytes], "little") for y in range(hm.height)]
+    if water is not None and any(water):
+        wet = bytes(terrain.pack_cells(water, w, hm.height, bt.version))
+        rows = [
+            row | int.from_bytes(wet[y * row_bytes:(y + 1) * row_bytes], "little")
+            for y, row in enumerate(rows)
+        ]
     wide = [row | (row << 1) | (row >> 1) for row in rows]
     tight = [
         wide[y] | (wide[y - 1] if y > 0 else 0) | (wide[y + 1] if y + 1 < hm.height else 0)
         for y in range(hm.height)
     ]
+    for (ax, ay), (bx, by) in _bridges(map_file):
+        # The cells under the deck, two cells to each side of its middle line.
+        clipped = terrain.clip_segment(
+            ax + border, ay + border, bx + border, by + border, -3.0, -3.0, w + 2.0, hm.height + 2.0,
+        )
+        if clipped is None:
+            continue
+        ax2, ay2, bx2, by2 = clipped
+        steps = max(1, int(math.hypot(bx2 - ax2, by2 - ay2) * 2.0))
+        for i in range(steps + 1):
+            cx = ax2 + (bx2 - ax2) * i / steps
+            cy = ay2 + (by2 - ay2) * i / steps
+            for y in range(max(0, int(cy) - 2), min(hm.height - 1, int(cy) + 2) + 1):
+                low, high = max(0, int(cx) - 2), min(w - 1, int(cx) + 2)
+                if high < low:
+                    continue
+                tight[y] &= ~(((1 << (high - low + 1)) - 1) << low)
 
     def blocked(x: int, y: int) -> bool:
         return bool((tight[y] >> x) & 1)
@@ -506,6 +568,25 @@ def _reachable_region(map_file: MapFile, start_x: int, start_y: int) -> bytearra
                     region[i] = 1
                     queue.append((nx, ny))
     return region
+
+
+def _bridges(map_file: MapFile) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """The two ends of each bridge, in cells of the playable area.
+
+    W3DBridgeBuffer::loadBridges: a bridge is an object with the flag of the
+    first point, and the next object with the flag of the second point.
+    """
+    bridges = []
+    objects = map_file.objects
+    for first, second in zip(objects, objects[1:]):
+        if first.flags & ObjectFlags.BRIDGE_POINT1 and second.flags & ObjectFlags.BRIDGE_POINT2:
+            ends = (first.x, first.y, second.x, second.y)
+            if all(math.isfinite(value) for value in ends):
+                bridges.append((
+                    (first.x / MAP_XY_FACTOR, first.y / MAP_XY_FACTOR),
+                    (second.x / MAP_XY_FACTOR, second.y / MAP_XY_FACTOR),
+                ))
+    return bridges
 
 
 def _nearest_open(blocked, x: int, y: int, x_lo: int, x_hi: int, y_lo: int, y_hi: int):

@@ -8,7 +8,9 @@ import random
 import pytest
 
 from cnc_zh_map_maker import generator, terrain
+from cnc_zh_map_maker.builder import safe_map_name
 from cnc_zh_map_maker.generator import (
+    MIDDLES,
     THEMES,
     Feature,
     MapOptions,
@@ -333,6 +335,27 @@ def test_the_name_follows_the_options_when_it_is_empty():
     assert spec_from_options(MapOptions(players=8, theme="urban", middle="open")).name == "Urban Plains 8P"
 
 
+def test_the_name_of_a_map_with_no_name_follows_the_language():
+    assert auto_name(MapOptions(players=4, theme="desert", middle="plateau"), "pt") == "Planalto do Deserto 4P"
+    assert auto_name(MapOptions(players=2, theme="snow", edge="sea"), "pt") == "Ilha Nevada 2P"
+    assert auto_name(MapOptions(players=3, theme="rock", chokepoints=True), "pt") == "Desfiladeiro Rochoso 3P"
+    assert auto_name(MapOptions(players=3, theme="rock", mountains=True), "pt-PT") == "Serra Rochosa 3P"
+    assert auto_name(MapOptions(players=2, theme="grass", river=True), "fr") == "Grass River 2P"
+    assert spec_from_options(MapOptions(players=8, theme="urban", middle="open"), "pt").name == "Campina Urbana 8P"
+    # A name that a person gave stays.
+    assert spec_from_options(MapOptions(name="My Map"), "pt").name == "My Map"
+    # Each choice has a name in the two languages, in plain letters: the game shows the name of the file.
+    for theme in THEMES:
+        for options in (
+            MapOptions(theme=theme, chokepoints=True), MapOptions(theme=theme, edge="sea"),
+            MapOptions(theme=theme, river=True), MapOptions(theme=theme, lakes=True),
+            MapOptions(theme=theme, mountains=True),
+        ) + tuple(MapOptions(theme=theme, middle=middle) for middle in MIDDLES):
+            english, portuguese = auto_name(options), auto_name(options, "pt")
+            assert english != portuguese and english.endswith(" 2P") and portuguese.endswith(" 2P")
+            assert portuguese.isascii() and safe_map_name(portuguese) == portuguese
+
+
 def test_bad_option_values_become_defaults():
     options = MapOptions.from_dict({
         "players": 99, "theme": "lava", "middle": 5, "supplies": "many", "oil": 7, "seed": -3,
@@ -376,7 +399,7 @@ OPTION_SETS = [
 
 @pytest.mark.parametrize("choices", OPTION_SETS, ids=lambda choices: f"{choices['players']}p-{choices['middle']}")
 def test_a_map_from_options_plays_without_a_repair(choices):
-    # tools/options_sweep.py builds all 1584 combinations; this is a sample.
+    # tools/options_sweep.py builds all 2376 combinations; this is a sample.
     generated = build_map(spec_from_options(MapOptions(**choices)))
     assert generated.issues == []
     assert generated.repairs == []

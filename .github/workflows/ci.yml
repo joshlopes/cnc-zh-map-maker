@@ -72,8 +72,12 @@ jobs:
         run: python -m pytest tests/test_corpus.py -q
 
   options:
-    name: Every combination of the options
+    name: Options sweep (part ${{ matrix.part }} of 4)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
 
@@ -87,10 +91,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --no-deps -e .
 
-      # The form of the GUI and the flags of the CLI: 1584 maps, each one
-      # valid and fair, with no warning and no repair.
+      # The form of the GUI, the flags of the CLI and the Quick tab: 3290
+      # maps, each one valid and fair, with no warning and no repair. Each
+      # of the four jobs builds every fourth map.
       - name: Build a map for each combination
-        run: python tools/options_sweep.py
+        run: python tools/options_sweep.py ${{ matrix.part }}/4
 
   exe:
     name: Windows exe (build and self test)
