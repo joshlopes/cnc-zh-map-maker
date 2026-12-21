@@ -13,6 +13,7 @@ about 97 % of the blended cells (the rest are edits made by hand).
 
 from __future__ import annotations
 
+import math
 import re
 from array import array
 
@@ -81,6 +82,110 @@ def compute_cliff_state(hm: HeightMap, version: int = 8) -> bytearray:
             if max(a, b, c, d) - min(a, b, c, d) > CLIFF_STEP_LIMIT:
                 state[row + (x >> 3)] |= 1 << (x & 7)
     return state
+
+
+def _range4(a: int, b: int, c: int, d: int) -> int:
+    return max(a, b, c, d) - min(a, b, c, d)
+
+
+def cell_ranges(hm: HeightMap) -> bytearray:
+    """One byte for each cell: its highest corner minus its lowest, in height steps."""
+    w, h = hm.width, hm.height
+    ranges = bytearray(w * h)
+    data = bytes(hm.data)
+    row = data[:w]
+    for y in range(h - 1):
+        above = data[(y + 1) * w:(y + 2) * w]
+        # Two flat rows at the same height need no work.
+        if row != above or row.count(row[:1]) != w:
+            ranges[y * w:y * w + w - 1] = bytes(map(_range4, row, row[1:], above, above[1:]))
+        row = above
+    return ranges
+
+
+_TOO_STEEP = bytes(1 if value > CLIFF_STEP_LIMIT else 0 for value in range(256))
+
+
+def cliff_cells(hm: HeightMap, ranges: bytearray | None = None) -> bytearray:
+    """One byte for each cell: 1 if the cell is too steep for ground units.
+
+    Give the ``cell_ranges`` of the height map if you have them.
+    """
+    return (cell_ranges(hm) if ranges is None else ranges).translate(_TOO_STEEP)
+
+
+_FLIP = bytes.maketrans(b"\x00\x01", b"\x01\x00")
+
+
+def grow_cells(cells: bytes | bytearray, width: int, height: int, reach: int) -> bytearray:
+    """Cell bytes (0 or 1), made larger by ``reach`` cells to every side."""
+    reach = max(0, int(reach))
+    mask = (1 << (8 * width)) - 1
+    wide = []
+    for y in range(height):
+        value = int.from_bytes(cells[y * width:(y + 1) * width], "little")
+        if value:
+            for _ in range(reach):
+                value |= (value << 8) | (value >> 8)
+        wide.append(value & mask)
+    grown = bytearray(width * height)
+    last = height - 1
+    for y in range(height):
+        value = 0
+        for other in range(max(0, y - reach), min(last, y + reach) + 1):
+            value |= wide[other]
+        if value:
+            grown[y * width:(y + 1) * width] = value.to_bytes(width, "little")
+    return grown
+
+
+def shrink_cells(cells: bytes | bytearray, width: int, height: int, reach: int) -> bytearray:
+    """Cell bytes (0 or 1), made smaller by ``reach`` cells from every side."""
+    return grow_cells(bytes(cells).translate(_FLIP), width, height, reach).translate(_FLIP)
+
+
+def merge_cells(*layers: bytes | bytearray | None) -> bytearray:
+    """Cell bytes (0 or 1) of several layers: 1 where any layer has 1."""
+    layers = [layer for layer in layers if layer is not None]
+    size = len(layers[0])
+    value = 0
+    for layer in layers:
+        value |= int.from_bytes(layer, "little")
+    return bytearray(value.to_bytes(size, "little"))
+
+
+_BIT_DIGITS = bytes.maketrans(b"\x00\x01", b"01")
+
+
+def pack_cells(cells: bytearray, width: int, height: int, version: int = 8) -> bytearray:
+    """Cell bytes (0 or 1) as cliff bits, in the layout of BlendTileData."""
+    row_bytes = BlendTileData.cliff_row_bytes(width, version)
+    state = bytearray(row_bytes * height)
+    for y in range(height):
+        row = bytes(cells[y * width:(y + 1) * width])
+        if any(row):
+            # Cell 0 is the lowest bit: the last digit of the number.
+            value = int(row.translate(_BIT_DIGITS)[::-1], 2)
+            value &= (1 << (8 * row_bytes)) - 1
+            state[y * row_bytes:(y + 1) * row_bytes] = value.to_bytes(row_bytes, "little")
+    return state
+
+
+def unpack_cells(bt: BlendTileData, width: int, height: int) -> bytearray:
+    """The cliff bits of BlendTileData as one byte (0 or 1) for each cell."""
+    row_bytes = BlendTileData.cliff_row_bytes(width, bt.version)
+    state = bytes(bt.cell_cliff_state)
+    cells = bytearray(width * height)
+    for y in range(height):
+        chunk = state[y * row_bytes:(y + 1) * row_bytes]
+        if any(chunk):
+            digits = bin(int.from_bytes(chunk, "little"))[:1:-1].encode()   # lowest bit first
+            row = bytes(digits[:width]).translate(_DIGIT_BITS)
+            cells[y * width:y * width + len(row)] = row
+    return cells
+
+
+_DIGIT_BITS = bytes.maketrans(b"01", b"\x00\x01")
 
 
 def get_cliff_bit(bt: BlendTileData, width: int, x: int, y: int) -> bool:
@@ -306,3 +411,69 @@ def build_blends(
             lookup[key] = ndx
         blend_ndxes[y * width + x] = ndx
     return blend_ndxes, tiles
+
+
+# ── Water ──────────────────────────────────────────────────────────────────
+
+def cells_below(hm: HeightMap, level: float) -> bytearray:
+    """One byte for each cell: 1 if a corner of the cell is below a height.
+
+    These are the cells under a water surface at ``level`` (world units).
+    """
+    w, h = hm.width, hm.height
+    low = bytes(1 if value * MAP_HEIGHT_SCALE < level else 0 for value in range(256))
+    wet = bytes(hm.data).translate(low)
+    cells = bytearray(w * h)
+    rows = [int.from_bytes(wet[y * w:(y + 1) * w], "little") for y in range(h)]
+    mask = (1 << (8 * (w - 1))) - 1    # the last grid point of a row starts no cell
+    for y in range(h - 1):
+        value = (rows[y] | (rows[y] >> 8) | rows[y + 1] | (rows[y + 1] >> 8)) & mask
+        if value:
+            cells[y * w:(y + 1) * w] = value.to_bytes(w, "little")
+    return cells
+
+
+def underwater_cells(hm: HeightMap, triggers: list) -> bytearray | None:
+    """One byte for each cell: 1 if the cell is under the water of a water area.
+
+    ``triggers`` are the polygon triggers of the map. The water of an area
+    is as high as its first point. None if the map has no water area.
+    """
+    areas = [trigger for trigger in triggers if trigger.is_water and len(trigger.points) >= 3]
+    if not areas:
+        return None
+    w, h, b = hm.width, hm.height, hm.border_size
+    cells = bytearray(w * h)
+    below_at: dict[int, bytearray] = {}
+    for trigger in areas:
+        level = trigger.points[0][2]
+        below = below_at.get(level)
+        if below is None:
+            below = below_at[level] = cells_below(hm, level)
+        if not any(below):
+            continue
+        points = [(x / 10.0 + b, y / 10.0 + b) for x, y, _z in trigger.points]
+        edges = [
+            (ax, ay, bx, by)
+            for (ax, ay), (bx, by) in zip(points, points[1:] + points[:1])
+            if ay != by
+        ]
+        y_lo = max(0, int(min(y for _x, y in points)) - 1)
+        y_hi = min(h - 1, int(max(y for _x, y in points)) + 1)
+        for gy in range(y_lo, y_hi + 1):
+            middle = gy + 0.5
+            crossings = sorted(
+                ax + (middle - ay) * (bx - ax) / (by - ay)
+                for ax, ay, bx, by in edges
+                if (ay <= middle < by) or (by <= middle < ay)
+            )
+            row = gy * w
+            for left, right in zip(crossings[0::2], crossings[1::2]):
+                # The cells with their middle between the two crossings.
+                x0 = max(0, int(math.ceil(left - 0.5)))
+                x1 = min(w, int(math.floor(right - 0.5)) + 1)
+                if x1 > x0:
+                    merged = int.from_bytes(cells[row + x0:row + x1], "little") | int.from_bytes(
+                        below[row + x0:row + x1], "little")
+                    cells[row + x0:row + x1] = merged.to_bytes(x1 - x0, "little")
+    return cells

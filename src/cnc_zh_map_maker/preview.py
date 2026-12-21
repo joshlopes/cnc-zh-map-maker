@@ -3,6 +3,9 @@
 The game shows ``<map name>.tga`` from the map folder in the skirmish menu.
 WorldBuilder writes this file as a 128 x 128 picture with 32 bits per pixel,
 and this module writes the same layout.
+
+The picture shows the ground textures with light and shade, the water, the
+roads and, when it is large enough, the trees and the buildings.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import zlib
 from pathlib import Path
 
 from cnc_zh_map_maker import terrain
+from cnc_zh_map_maker.data_model import MAP_HEIGHT_SCALE, MAP_XY_FACTOR, ObjectFlags
 from cnc_zh_map_maker.map_file import MapFile
 
 PREVIEW_SIZE = 128
@@ -33,6 +37,19 @@ _FAMILY_COLOURS = [
     ("Wood", (124, 94, 62)),
 ]
 _DEFAULT_COLOUR = (128, 128, 128)
+_SHALLOW_WATER = (86, 150, 176)
+_DEEP_WATER = (30, 78, 128)
+_PAVED_ROAD = (62, 62, 66)
+_DIRT_ROAD = (150, 124, 90)
+_PAVED_START = ("TwoLane", "FourLane", "Cobble", "Sidewalk", "Asphalt")
+_PLANT = (30, 66, 32)
+_SNOW_PLANT = (120, 150, 132)
+_ROCK = (92, 88, 82)
+_SUPPLY = (240, 200, 60)
+_TECH = (232, 120, 44)
+_HOUSE = (84, 60, 48)
+_PLANT_START = ("Tree", "Bush", "DesertShrub", "Hedge")
+_ROCK_START = ("Rock", "Boulders")
 
 
 def texture_colour(name: str) -> tuple[int, int, int]:
@@ -45,8 +62,22 @@ def texture_colour(name: str) -> tuple[int, int, int]:
     return _DEFAULT_COLOUR
 
 
-def render_preview(map_file: MapFile, size: int = PREVIEW_SIZE) -> list[list[tuple[int, int, int]]]:
-    """Render the playable area. Returns rows of (r, g, b), north row first."""
+def road_colour(name: str) -> tuple[int, int, int]:
+    """The colour of a road in the preview: dark for a paved road, light brown for a track."""
+    colour = _PAVED_ROAD if name.startswith(_PAVED_START) else _DIRT_ROAD
+    if "snow" in name.lower():
+        return tuple((c + 232) // 2 for c in colour)  # type: ignore[return-value]
+    return colour
+
+
+def render_preview(
+    map_file: MapFile, size: int = PREVIEW_SIZE, details: bool | None = None,
+) -> list[list[tuple[int, int, int]]]:
+    """Render the playable area. Returns rows of (r, g, b), north row first.
+
+    With ``details`` the picture also has a dot for each tree, rock and
+    building. The default is to show them from 256 pixels.
+    """
     hm = map_file.height_map
     bt = map_file.blend_tiles
     border = hm.border_size
@@ -63,6 +94,8 @@ def render_preview(map_file: MapFile, size: int = PREVIEW_SIZE) -> list[list[tup
     low = min(data) if data else 0
     high = max(data) if data else 0
     span = max(1, high - low)
+    water = terrain.underwater_cells(hm, map_file.polygon_triggers)
+    level = _water_level(map_file) if water is not None else 0.0
 
     rows = []
     for py in range(size):
@@ -74,6 +107,13 @@ def render_preview(map_file: MapFile, size: int = PREVIEW_SIZE) -> list[list[tup
             gx = border + min(play_w - 1, int((px + 0.5) * play_w / size))
             gx = min(max(gx, 1), hm.width - 2)
             i = gy * width + gx
+            if water is not None and water[i]:
+                # Deep water is darker.
+                depth = min(1.0, max(0.0, (level - data[i] * MAP_HEIGHT_SCALE) / 7.0))
+                row.append(tuple(
+                    int(a + (b - a) * depth) for a, b in zip(_SHALLOW_WATER, _DEEP_WATER)
+                ))
+                continue
             if have_tiles:
                 tile = tiles[i]
                 colour = colour_of_tile.get(tile)
@@ -89,7 +129,65 @@ def render_preview(map_file: MapFile, size: int = PREVIEW_SIZE) -> list[list[tup
             shade = 0.45 if shade < 0.45 else 1.5 if shade > 1.5 else shade
             row.append(tuple(min(255, int(c * shade)) for c in colour))
         rows.append(row)
+
+    world_w, world_h = play_w * MAP_XY_FACTOR, play_h * MAP_XY_FACTOR
+
+    def pixel(x: float, y: float) -> tuple[float, float]:
+        return x / world_w * size, size - y / world_h * size
+
+    def dot(x: float, y: float, colour: tuple[int, int, int], side: int) -> None:
+        """A square of ``side`` pixels at a place of the map."""
+        cx, cy = pixel(x, y)
+        x0, y0 = int(cx) - (side - 1) // 2, int(cy) - (side - 1) // 2
+        for qy in range(max(0, y0), min(size, y0 + side)):
+            for qx in range(max(0, x0), min(size, x0 + side)):
+                rows[qy][qx] = colour
+
+    # A road is a pair of objects: its two ends.
+    objects = map_file.objects
+    thick = 1 if size >= 384 else 0
+    for first, second in zip(objects, objects[1:]):
+        if first.flags & ObjectFlags.ROAD_POINT1 and second.flags & ObjectFlags.ROAD_POINT2:
+            colour = road_colour(first.name)
+            (ax, ay), (bx, by) = pixel(first.x, first.y), pixel(second.x, second.y)
+            steps = int(max(abs(bx - ax), abs(by - ay)) * 2) + 1
+            for k in range(steps + 1):
+                t = k / steps
+                qx, qy = int(ax + (bx - ax) * t), int(ay + (by - ay) * t)
+                for oy in range(qy, qy + thick + 1):
+                    for ox in range(qx, qx + thick + 1):
+                        if 0 <= ox < size and 0 <= oy < size:
+                            rows[oy][ox] = colour
+
+    if details if details is not None else size >= 256:
+        large = 2 if size >= 384 else 0
+        # A tree is about two cells wide.
+        tree = 2 if size >= 1.4 * max(play_w, play_h) else 1
+        for obj in objects:
+            if obj.is_waypoint or obj.is_road_or_bridge or obj.name.startswith("Amb"):
+                continue
+            name = obj.name
+            if name.startswith(_PLANT_START):
+                colour = _SNOW_PLANT if "snow" in name.lower() else _PLANT
+                dot(obj.x, obj.y, colour, tree if name.startswith("Tree") else 1)
+            elif name.startswith(_ROCK_START):
+                dot(obj.x, obj.y, _ROCK, 1)
+            elif name.startswith("Supply"):
+                dot(obj.x, obj.y, _SUPPLY, (3 if name == "SupplyDock" else 1) + large)
+            elif name.startswith("Tech"):
+                dot(obj.x, obj.y, _TECH, 3 + large)
+            else:
+                dot(obj.x, obj.y, _HOUSE, 1 + large)
     return rows
+
+
+def _water_level(map_file: MapFile) -> float:
+    """The height of the highest water surface of the map."""
+    levels = [
+        trigger.points[0][2] for trigger in map_file.polygon_triggers
+        if trigger.is_water and trigger.points
+    ]
+    return float(max(levels)) if levels else 0.0
 
 
 def preview_tga_bytes(map_file: MapFile, size: int = PREVIEW_SIZE) -> bytes:

@@ -34,11 +34,12 @@ import enum
 import math
 import random
 import re
+import unicodedata
 from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cnc_zh_map_maker import terrain
+from cnc_zh_map_maker import landscape, terrain
 from cnc_zh_map_maker.catalog import texture_shape
 from cnc_zh_map_maker.datachunk import PropertyDict
 from cnc_zh_map_maker.data_model import (
@@ -52,6 +53,7 @@ from cnc_zh_map_maker.data_model import (
     HeightMap,
     Light,
     MapObject,
+    ObjectFlags,
     PolygonTrigger,
     ScriptList,
     Side,
@@ -62,12 +64,16 @@ from cnc_zh_map_maker.data_model import (
     TimeOfDayLighting,
     Weather,
 )
+from cnc_zh_map_maker.landscape import Ground
+from cnc_zh_map_maker.landscape import ValueNoise as _ValueNoise
 from cnc_zh_map_maker.map_file import MapFile
 
 DEFAULT_BORDER = 30        # cells; the most common value in real maps
 DEFAULT_BASE_HEIGHT = 10.0  # world units; WorldBuilder starts a map at 16 steps
 MAX_HEIGHT = 255 * MAP_HEIGHT_SCALE
 MAX_TEXTURES = 64
+# Dry ground is at least this far above the water, in world units.
+LAND_ABOVE_WATER = 1.875
 
 
 class MapSize(enum.Enum):
@@ -168,13 +174,25 @@ PATH_BACKDOOR = "Backdoor"
 AREA_INNER = "InnerPerimeter"
 AREA_OUTER = "OuterPerimeter"
 AREA_COMBAT = "CombatZone"
+# WorldBuilder puts this water area over the whole map, as a rectangle.
+WATER_AREA_NAME = "Default Water"
+# Scenery: a plant, a rock or a small thing that the builder leaves out where
+# it would stand in water, on a cliff or inside a base.
+_SCENERY_START = ("Tree", "Bush", "Rock", "DesertShrub", "Boulders", "Hedge")
+
+
+def is_scenery(type_name: str) -> bool:
+    """True for a plant or a rock: an object that is only there for the look."""
+    return type_name.startswith(_SCENERY_START)
 
 _NAME_OK = re.compile(r"[^A-Za-z0-9 _\-\[\]()+.]")
 
 
 def safe_map_name(name: str) -> str:
     """Make a name the game can use for the map folder and the map file."""
-    cleaned = _NAME_OK.sub("", name.encode("ascii", "ignore").decode("ascii")).strip(" .")
+    # A letter with an accent keeps its letter: "Sao" for "São".
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    cleaned = _NAME_OK.sub("", plain).strip(" .")
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned[:48].strip() or "Generated Map"
 
@@ -204,6 +222,7 @@ class _PendingObject:
     owner: str
     z: float = 0.0
     props: dict[str, object] = field(default_factory=dict)
+    scenery: bool = False
 
 
 class MapBuilder:
@@ -249,6 +268,9 @@ class MapBuilder:
         self._next_waypoint_id = 1
         self._next_trigger_id = 1
         self._next_unique = 1
+        self._water_level: float | None = None
+        self._roads: list[tuple] = []
+        self._terrain_cache: tuple | None = None
 
         # Automatic helpers. Switch them off for a map that sets all by hand.
         self.auto_ai = True
@@ -309,15 +331,20 @@ class MapBuilder:
         coverage: float = 0.3,
         scale: float = 18.0,
         seed: int | None = 0,
+        order: int = 1,
     ) -> "MapBuilder":
         """Paint irregular patches over the whole map.
 
         ``coverage`` is the share of the map the patches take (0..1) and
-        ``scale`` is the size of a patch in cells.
+        ``scale`` is the size of a patch in cells. With ``order`` above 1 the
+        patches look the same after a turn of ``1 / order`` around the map
+        centre (see ``add_relief``).
         """
         name = texture or self._theme.patch
         coverage = min(max(coverage, 0.0), 1.0)
-        self._paint_ops.append(("patches", self._texture_id(name), coverage, max(2.0, float(scale)), seed))
+        self._paint_ops.append((
+            "patches", self._texture_id(name), coverage, max(2.0, float(scale)), seed, max(1, int(order)),
+        ))
         return self
 
     def paint_cliffs(self, texture: str | None = None, min_slope: float = 6.0) -> "MapBuilder":
@@ -327,7 +354,47 @@ class MapBuilder:
         units. Ground units cannot pass a cell above 9.8.
         """
         name = texture or self._theme.cliff
-        self._paint_ops.append(("cliffs", self._texture_id(name), float(min_slope)))
+        self._paint_ops.append(("cliffs", self._texture_id(name), float(min_slope), None, True))
+        return self
+
+    def paint_slopes(self, texture: str, min_slope: float, max_slope: float) -> "MapBuilder":
+        """Paint the ground with a slope between two values, in world units inside one cell."""
+        self._paint_ops.append(("cliffs", self._texture_id(texture), float(min_slope), float(max_slope), False))
+        return self
+
+    def paint_shore(
+        self, beach: str, bed: str | None = None, land: int = 2, shallow: int = 2,
+    ) -> "MapBuilder":
+        """Paint the edge of the water, and the ground under the water.
+
+        The beach is ``land`` cells of dry ground next to the water and
+        ``shallow`` cells of the water. ``bed`` is the texture of the ground
+        under the rest of the water.
+        """
+        bed_id = -1 if bed is None else self._texture_id(bed)
+        self._paint_ops.append(("shore", self._texture_id(beach), bed_id, max(0, int(land)), max(0, int(shallow))))
+        return self
+
+    def paint_heights(self, texture: str, low: float, high: float = MAX_HEIGHT) -> "MapBuilder":
+        """Paint the ground between two heights (world units): snow on the peaks."""
+        self._paint_ops.append(("heights", self._texture_id(texture), float(low), float(high)))
+        return self
+
+    def paint_shape(
+        self, texture: str, center: tuple[float, float], radius: float, waves: tuple = (), turn: float = 0.0,
+    ) -> "MapBuilder":
+        """Paint a round patch with an irregular outline (see ``add_mesa``)."""
+        table = tuple(landscape.outline(max(1.0, float(radius)), waves, turn))
+        self._paint_ops.append(("shape", self._texture_id(texture), float(center[0]), float(center[1]), table))
+        return self
+
+    def paint_line(self, texture: str, points: list[tuple[float, float]], half_width: float = 2.0) -> "MapBuilder":
+        """Paint a band along a line of points: a track, the bank of a river."""
+        if len(points) >= 2:
+            self._paint_ops.append((
+                "band", self._texture_id(texture), tuple((float(x), float(y)) for x, y in points),
+                max(0.6, float(half_width)),
+            ))
         return self
 
     # ── Heights ────────────────────────────────────────────────────────
@@ -415,6 +482,7 @@ class MapBuilder:
         end: tuple[float, float],
         width: float = 5.0,
         max_slope: float | None = None,
+        dry: bool = False,
     ) -> "MapBuilder":
         """Cut an even slope from ``start`` to ``end``, ``width`` cells to each side.
 
@@ -425,10 +493,13 @@ class MapBuilder:
         short. With ``max_slope`` (world units for each cell) the ramp is never
         steeper: it digs into the ground at ``start``, or fills it, as much as
         that needs. The ground at ``end`` keeps its height.
+
+        With ``dry`` the ramp stays above the water of the map: it is a
+        causeway where it crosses a lake or a river.
         """
         self._height_ops.append((
             "ramp", float(start[0]), float(start[1]), float(end[0]), float(end[1]),
-            max(1.0, float(width)), None if max_slope is None else max(0.0, float(max_slope)),
+            max(1.0, float(width)), None if max_slope is None else max(0.0, float(max_slope)), bool(dry),
         ))
         return self
 
@@ -442,6 +513,233 @@ class MapBuilder:
         self._height_ops.append(("flatten", float(center[0]), float(center[1]), float(radius), max(0.0, float(blend))))
         return self
 
+    def add_relief(
+        self, amplitude: float = 4.0, scale: float = 40.0, order: int = 1, seed: int | None = 0,
+    ) -> "MapBuilder":
+        """Add soft hills over the whole map, at most ``amplitude`` world units high.
+
+        ``scale`` is the size of a hill in cells. With ``order`` above 1, the
+        hills look the same after a turn of ``1 / order`` around the map
+        centre: give the number of players for a fair map.
+        """
+        self._height_ops.append(("relief", float(amplitude), max(8.0, float(scale)), max(1, int(order)), seed))
+        return self
+
+    def add_mesa(
+        self,
+        center: tuple[float, float],
+        radius: float,
+        height: float,
+        edge_width: float = 5.0,
+        waves: tuple = (),
+        turn: float = 0.0,
+        cliff: bool = False,
+    ) -> "MapBuilder":
+        """Add high ground with a flat top and an irregular outline.
+
+        ``waves`` come from ``landscape.lobes``; ``turn`` (radians) turns the
+        shape. With ``cliff`` the side is a wall: add a ramp as the way up.
+        """
+        table = tuple(landscape.outline(max(1.0, float(radius)), waves, turn))
+        self._height_ops.append((
+            "shape", float(center[0]), float(center[1]), table, max(0.5, float(edge_width)),
+            float(height), None, False, (0.02, 0.98) if cliff else None, 0.0, 0,
+        ))
+        return self
+
+    def add_mound(
+        self,
+        center: tuple[float, float],
+        radius: float,
+        height: float,
+        waves: tuple = (),
+        turn: float = 0.0,
+        rough: float = 0.0,
+        seed: int | None = 0,
+        impassable: bool = False,
+    ) -> "MapBuilder":
+        """Add a hill with an irregular outline. ``rough`` (0..0.5) makes it rugged.
+
+        With ``impassable`` it is a mountain: no unit can cross its higher part.
+        """
+        radius = max(1.0, float(radius))
+        table = tuple(landscape.outline(radius, waves, turn))
+        # The slope goes from the top to the outline in each direction.
+        self._height_ops.append((
+            "shape", float(center[0]), float(center[1]), table, max(table),
+            float(height), None, False, (0.3, 9.9) if impassable else None, float(rough), seed,
+        ))
+        return self
+
+    def add_mountains(
+        self,
+        points: list[tuple[float, float]],
+        height: float,
+        width: float | list[float] = 9.0,
+        strengths: list[float] | None = None,
+        rough: float = 0.3,
+        seed: int | None = 0,
+        impassable: bool = True,
+    ) -> "MapBuilder":
+        """Add a chain of mountains along a line of points.
+
+        ``width`` is the half width in cells; ``strengths`` (about 0..1.2)
+        is the height at each point, for peaks and saddles. Both can be one
+        value, or one value for each point. The foot of the mountains is a
+        slope; with ``impassable`` no unit can cross the higher part. Leave a
+        gap between two chains as a pass.
+        """
+        if len(points) < 2:
+            raise ValueError("a chain of mountains needs at least 2 points")
+        count = len(points)
+        widths = [float(v) for v in width] if isinstance(width, (list, tuple)) else [float(width)] * count
+        if len(widths) != count or (strengths is not None and len(strengths) != count):
+            raise ValueError("give one width and one strength for each point")
+        edge = max(1.0, sum(widths) / count)
+        self._height_ops.append((
+            "band", tuple((float(x), float(y)) for x, y in points), tuple(widths), edge, float(height), None,
+            None if strengths is None else tuple(float(v) for v in strengths),
+            (0.3, 9.9) if impassable else None, float(rough), seed,
+        ))
+        return self
+
+    def add_mountain_rim(
+        self,
+        radius: float,
+        height: float,
+        waves: tuple = (),
+        edge_width: float = 12.0,
+        rough: float = 0.3,
+        seed: int | None = 0,
+        outline: list[float] | None = None,
+    ) -> "MapBuilder":
+        """Put mountains around the map: the ground rises beyond ``radius`` cells from the centre.
+
+        ``outline`` is a table from ``landscape.outline`` or
+        ``landscape.box_outline``; it takes the place of ``radius`` and ``waves``.
+        """
+        table = tuple(outline) if outline else tuple(landscape.outline(max(1.0, float(radius)), waves))
+        self._height_ops.append((
+            "shape", self.width / 2.0, self.height / 2.0, table, max(1.0, float(edge_width)),
+            float(height), None, True, (0.3, 9.9), float(rough), seed,
+        ))
+        return self
+
+    # ── Water ──────────────────────────────────────────────────────────
+
+    def set_water_level(self, world_height: float | None) -> "MapBuilder":
+        """Put a water surface over the whole map, at this height.
+
+        Ground below the surface is under water, and ground units cannot
+        cross it. The lakes, rivers and seas of this builder dig the ground
+        below the surface; all other ground stays dry. The file holds the
+        height as a whole number. ``None`` takes the water away.
+        """
+        self._water_level = None if world_height is None else float(int(round(min(max(world_height, 1.0), MAX_HEIGHT))))
+        return self
+
+    @property
+    def water_level(self) -> float | None:
+        return self._water_level
+
+    def _water_floor(self, depth: float) -> float:
+        """The height of the ground under water. Makes the water if there is none."""
+        if self._water_level is None:
+            self.set_water_level(max(3.0, self._base_height - 4.0))
+        if ("floor",) not in self._height_ops:
+            # The ground that is there now stays dry.
+            self._height_ops.append(("floor",))
+        return max(0.0, self._water_level - max(1.0, float(depth)))
+
+    def add_lake(
+        self,
+        center: tuple[float, float],
+        radius: float,
+        depth: float = 8.0,
+        bank: float = 6.0,
+        waves: tuple = (),
+        turn: float = 0.0,
+    ) -> "MapBuilder":
+        """Add a lake with an irregular shore. ``bank`` is the width of its slope in cells."""
+        target = self._water_floor(depth)
+        table = tuple(landscape.outline(max(2.0, float(radius)), waves, turn))
+        self._height_ops.append((
+            "shape", float(center[0]), float(center[1]), table, max(1.0, float(bank)),
+            0.0, target, False, None, 0.0, 0,
+        ))
+        return self
+
+    def add_sea(
+        self,
+        radius: float,
+        depth: float = 10.0,
+        beach: float = 10.0,
+        waves: tuple = (),
+        outline: list[float] | None = None,
+    ) -> "MapBuilder":
+        """Put the sea around the land: the ground beyond ``radius`` cells from the centre goes under water.
+
+        ``outline`` is a table from ``landscape.outline`` or
+        ``landscape.box_outline``; it takes the place of ``radius`` and ``waves``.
+        """
+        target = self._water_floor(depth)
+        table = tuple(outline) if outline else tuple(landscape.outline(max(4.0, float(radius)), waves))
+        self._height_ops.append((
+            "shape", self.width / 2.0, self.height / 2.0, table, max(1.0, float(beach)),
+            0.0, target, True, None, 0.0, 0,
+        ))
+        return self
+
+    def add_river(
+        self,
+        points: list[tuple[float, float]],
+        width: float | list[float] = 5.0,
+        depth: float = 7.0,
+        bank: float = 4.0,
+    ) -> "MapBuilder":
+        """Dig a river along a line of points. ``width`` is the half width of the water in cells.
+
+        Ground units cannot cross a river: add a ford with ``add_ford``.
+        """
+        if len(points) < 2:
+            raise ValueError("a river needs at least 2 points")
+        target = self._water_floor(depth)
+        count = len(points)
+        bank = max(1.0, float(bank))
+        widths = [float(v) for v in width] if isinstance(width, (list, tuple)) else [float(width)] * count
+        if len(widths) != count:
+            raise ValueError("give one width for each point")
+        self._height_ops.append((
+            "band", tuple((float(x), float(y)) for x, y in points), tuple(v + bank for v in widths), bank,
+            0.0, target, None, None, 0.0, 0,
+        ))
+        return self
+
+    def add_ford(
+        self, start: tuple[float, float], end: tuple[float, float], width: float = 6.0,
+    ) -> "MapBuilder":
+        """Make a dry way through water, from one bank to the other.
+
+        ``start`` and ``end`` are on the two banks. The way is ``width`` cells
+        wide to each side. Add it after the water.
+        """
+        return self.add_ramp(start, end, width=width, dry=True)
+
+    def survey(self) -> Ground:
+        """The terrain as it is now: where units can go, and the ways between places.
+
+        Ask it before you place buildings. The work is kept for ``build``.
+        """
+        heights, blocked = self._build_terrain(keep=True)
+        hm = self._quantize(heights)
+        return self._make_ground(hm, heights, blocked, terrain.cliff_cells(hm), self._water_cells(hm))
+
+    def ground_now(self) -> Ground:
+        """Like ``survey``, for a look at the terrain that keeps no work."""
+        heights, blocked = self._build_terrain()
+        hm = self._quantize(heights)
+        return self._make_ground(hm, heights, blocked, terrain.cliff_cells(hm), self._water_cells(hm))
+
     # ── Objects ────────────────────────────────────────────────────────
 
     def add_object(
@@ -451,6 +749,7 @@ class MapBuilder:
         angle: float = 0.0,
         owner: str | None = None,
         z: float = 0.0,
+        scenery: bool | None = None,
     ) -> "MapBuilder":
         """Place an object.
 
@@ -460,7 +759,11 @@ class MapBuilder:
             angle: rotation in degrees
             owner: name of the owning team; default is the civilian team
             z: height above the ground in world units
+            scenery: leave the object out where it would stand in water, on
+                a cliff or inside a base. Default: true for plants and rocks.
         """
+        if scenery is None:
+            scenery = is_scenery(type_name)
         self._objects.append(
             _PendingObject(
                 name=type_name,
@@ -469,8 +772,24 @@ class MapBuilder:
                 angle=math.radians(angle),
                 owner=CIVILIAN_TEAM if owner is None else owner,
                 z=float(z),
+                scenery=bool(scenery),
             )
         )
+        return self
+
+    def add_road(self, points: list[tuple[float, float]], kind: str = "DirtRoad") -> "MapBuilder":
+        """Lay a road along a line of points.
+
+        A road is a picture on the ground: it changes no height and stops no
+        unit. ``kind`` is the name of a road of the game, such as "DirtRoad",
+        "GravelRoad" or "TwoLaneOld2". Two roads join where they have the
+        same point; at most four road ends can meet in one point.
+        """
+        # The game joins two pieces only at exactly the same place.
+        line = [(round(float(x) * 8.0) / 8.0, round(float(y) * 8.0) / 8.0) for x, y in points]
+        line = [point for i, point in enumerate(line) if i == 0 or point != line[i - 1]]
+        if len(line) >= 2:
+            self._roads.append((kind, tuple(line)))
         return self
 
     def add_supply_dock(self, player_number: int, position: tuple[float, float], angle: float = 0.0) -> "MapBuilder":
@@ -657,18 +976,61 @@ class MapBuilder:
 
     def _build(self) -> MapFile:
         map_file = MapFile()
-        heights = self._build_heights()
-        map_file.height_map = self._quantize(heights)
-        map_file.blend_tiles = self._build_blend_tiles(map_file.height_map, self._build_blocked())
+        heights, blocked = self._build_terrain()
+        hm = self._quantize(heights)
+        map_file.height_map = hm
+        ranges = terrain.cell_ranges(hm)
+        cliffs = terrain.cliff_cells(hm, ranges)
+        water = self._water_cells(hm)
+        map_file.blend_tiles = self._build_blend_tiles(hm, blocked, cliffs, water, ranges)
         map_file.world_info = PropertyDict().set_int("weather", int(self.weather))
         map_file.sides = standard_sides()
         map_file.lighting = self._custom_lighting or standard_lighting(self._time_of_day)
+        ground = self._make_ground(hm, heights, blocked, cliffs, water)
         if self.auto_ai and len(self._starts) >= 2:
-            self._add_ai_helpers(map_file.height_map, map_file.blend_tiles)
-        map_file.objects = self._build_objects(map_file.height_map, map_file.blend_tiles)
-        map_file.polygon_triggers = list(self._triggers)
+            self._add_ai_helpers(ground)
+        map_file.objects = self._build_objects(ground)
+        map_file.polygon_triggers = list(self._triggers) + self._water_triggers(water)
         map_file.waypoint_links = list(self._links)
         return map_file
+
+    def _water_cells(self, hm: HeightMap) -> bytearray | None:
+        """1 for each cell that is under water, or None for a map without water."""
+        if self._water_level is None:
+            return None
+        return terrain.cells_below(hm, self._water_level)
+
+    def _water_triggers(self, water: bytearray | None) -> list[PolygonTrigger]:
+        """The water surface: one area over the whole map, as real maps have it."""
+        if self._water_level is None or water is None or not any(water):
+            return []
+        b = self.border
+        x0, y0 = -b * MAP_XY_FACTOR, -b * MAP_XY_FACTOR
+        x1, y1 = (self._total_w - b) * MAP_XY_FACTOR, (self._total_h - b) * MAP_XY_FACTOR
+        z = int(self._water_level)
+        used = {trigger.id for trigger in self._triggers}
+        number = max(used, default=0) + 1
+        return [PolygonTrigger(
+            name=WATER_AREA_NAME,
+            id=number,
+            is_water=1,
+            points=[(int(x0), int(y0), z), (int(x1), int(y0), z), (int(x1), int(y1), z), (int(x0), int(y1), z)],
+        )]
+
+    def _make_ground(
+        self, hm: HeightMap, heights: array, blocked: bytearray, cliffs: bytearray, water: bytearray | None,
+    ) -> Ground:
+        """Where units can go: not on a cliff, not in water, not outside the playable area."""
+        w, h, b = hm.width, hm.height, self.border
+        cells = terrain.merge_cells(cliffs, blocked, water)
+        outside = b"\x01" * w
+        for gy in range(h):
+            if gy < b or gy >= h - b - 1:
+                cells[gy * w:(gy + 1) * w] = outside
+            else:
+                cells[gy * w:gy * w + b] = outside[:b]
+                cells[gy * w + w - b - 1:(gy + 1) * w] = outside[:b + 1]
+        return Ground(w, h, b, heights, cells, water or bytearray(w * h))
 
     def build_and_save(
         self,
@@ -692,9 +1054,65 @@ class MapBuilder:
 
     # ── Internal: heights ──────────────────────────────────────────────
 
-    def _build_heights(self) -> array:
+    def _build_terrain(self, keep: bool = False) -> tuple[array, bytearray]:
+        """The height of every grid point, and the cells that a wall covers.
+
+        The second value has 1 for each cell that no unit can cross, whatever
+        its slope. WorldBuilder has a tool that paints cells impassable, and
+        real maps use it a lot. The walls made with ``cliff=True`` and the
+        mountains are painted in the same way. A ramp or a flat place made
+        later opens them again.
+
+        With ``keep`` the result stays in the builder, and the next call
+        starts from it: it only does the work that was added since.
+        """
         w, h, b = self._total_w, self._total_h, self.border
-        heights = array("f", [self._base_height]) * (w * h)
+        ops = self._height_ops
+        key = (w, h, b, self._base_height, self._water_level)
+        cache = self._terrain_cache
+        done = 0
+        if cache is not None and cache[0] == key and cache[1] == ops[:len(cache[1])]:
+            done = len(cache[1])
+            heights, blocked = array("f", cache[2]), bytearray(cache[3])
+        else:
+            heights = array("f", [self._base_height]) * (w * h)
+            blocked = bytearray(w * h)
+        for op in ops[done:]:
+            self._apply_height_op(op, heights, blocked)
+        if keep:
+            self._terrain_cache = (key, list(ops), array("f", heights), bytearray(blocked))
+
+        if self.auto_flatten_bases:
+            for start in self._starts.values():
+                self._flatten(heights, start.x, start.y, self.base_radius, self.base_radius * 0.6)
+                self._block_circle(blocked, start.x, start.y, 0.0, self.base_radius, 0)
+        return heights, blocked
+
+    def _block_cells(self, x_lo: float, x_hi: float, y_lo: float, y_hi: float):
+        """The cells of a box: (index, x, y) with the middle of each cell."""
+        w, h, b = self._total_w, self._total_h, self.border
+        x0, x1 = max(0, int(math.floor(x_lo)) + b), min(w - 2, int(math.ceil(x_hi)) + b)
+        y0, y1 = max(0, int(math.floor(y_lo)) + b), min(h - 2, int(math.ceil(y_hi)) + b)
+        for gy in range(y0, y1 + 1):
+            for gx in range(x0, x1 + 1):
+                yield gy * w + gx, gx - b + 0.5, gy - b + 0.5
+
+    def _block_circle(self, blocked: bytearray, cx: float, cy: float, inner: float, outer: float, value: int) -> None:
+        for i, x, y in self._block_cells(cx - outer, cx + outer, cy - outer, cy + outer):
+            if inner <= math.hypot(x - cx, y - cy) <= outer:
+                blocked[i] = value
+
+    def _block_line(
+        self, blocked: bytearray, sx: float, sy: float, ex: float, ey: float, reach: float, value: int,
+    ) -> None:
+        for i, x, y in self._block_cells(
+            min(sx, ex) - reach, max(sx, ex) + reach, min(sy, ey) - reach, max(sy, ey) + reach,
+        ):
+            if _segment_distance(x, y, sx, sy, ex, ey)[0] <= reach:
+                blocked[i] = value
+
+    def _apply_height_op(self, op: tuple, heights: array, blocked: bytearray) -> None:
+        w, h, b = self._total_w, self._total_h, self.border
 
         def box(cx: float, cy: float, r: float) -> tuple[int, int, int, int]:
             return (
@@ -704,129 +1122,129 @@ class MapBuilder:
                 min(h - 1, int(math.ceil(cy + r)) + b),
             )
 
-        for op in self._height_ops:
-            kind = op[0]
-            if kind == "hill":
-                _, cx, cy, radius, height, falloff = op
-                if radius <= 0:
-                    continue
-                x0, x1, y0, y1 = box(cx, cy, radius)
-                for gy in range(y0, y1 + 1):
-                    dy = gy - b - cy
-                    for gx in range(x0, x1 + 1):
-                        dx = gx - b - cx
-                        dist = math.sqrt(dx * dx + dy * dy)
-                        if dist < radius:
-                            heights[gy * w + gx] += height * (1.0 - dist / radius) ** falloff
-            elif kind == "plateau":
-                _, cx, cy, radius, height, edge, _cliff = op
-                if radius <= 0:
-                    continue
-                x0, x1, y0, y1 = box(cx, cy, radius)
-                for gy in range(y0, y1 + 1):
-                    dy = gy - b - cy
-                    for gx in range(x0, x1 + 1):
-                        dx = gx - b - cx
-                        dist = math.sqrt(dx * dx + dy * dy)
-                        if dist < radius:
-                            heights[gy * w + gx] += height * _smoothstep((radius - dist) / edge)
-            elif kind == "ridge":
-                _, sx, sy, ex, ey, height, width, cliff = op
-                # A wall has a flat top and steep sides. A ridge is round.
-                side = _wall_side(width, height) if cliff else width
-                x0 = max(0, int(math.floor(min(sx, ex) - width)) + b)
-                x1 = min(w - 1, int(math.ceil(max(sx, ex) + width)) + b)
-                y0 = max(0, int(math.floor(min(sy, ey) - width)) + b)
-                y1 = min(h - 1, int(math.ceil(max(sy, ey) + width)) + b)
-                for gy in range(y0, y1 + 1):
-                    for gx in range(x0, x1 + 1):
-                        dist, _t = _segment_distance(gx - b, gy - b, sx, sy, ex, ey)
-                        if dist < width:
-                            heights[gy * w + gx] += height * _smoothstep((width - dist) / side)
-            elif kind == "ramp":
-                _, sx, sy, ex, ey, width, max_slope = op
-                # The file holds no height out of this range.
-                start_h = min(max(heights[self._index(sx, sy)], 0.0), MAX_HEIGHT)
-                end_h = min(max(heights[self._index(ex, ey)], 0.0), MAX_HEIGHT)
-                if max_slope is not None:
-                    limit = max_slope * math.hypot(ex - sx, ey - sy)
-                    start_h = min(max(start_h, end_h - limit), end_h + limit)
-                reach = width * 1.6
-                x0 = max(0, int(math.floor(min(sx, ex) - reach)) + b)
-                x1 = min(w - 1, int(math.ceil(max(sx, ex) + reach)) + b)
-                y0 = max(0, int(math.floor(min(sy, ey) - reach)) + b)
-                y1 = min(h - 1, int(math.ceil(max(sy, ey) + reach)) + b)
-                for gy in range(y0, y1 + 1):
-                    for gx in range(x0, x1 + 1):
-                        dist, t = _segment_distance(gx - b, gy - b, sx, sy, ex, ey)
-                        if dist < reach:
-                            target = start_h + (end_h - start_h) * t
-                            weight = 1.0 if dist <= width else _smoothstep((reach - dist) / (reach - width))
-                            i = gy * w + gx
-                            heights[i] += (target - heights[i]) * weight
-            elif kind == "noise":
-                _, amplitude, scale, seed = op
-                noise = _ValueNoise(seed)
-                for gy in range(h):
-                    ny = gy / scale
-                    row = gy * w
-                    for gx in range(w):
-                        heights[row + gx] += amplitude * noise.at(gx / scale, ny)
-            elif kind == "flatten":
-                _, cx, cy, radius, blend = op
-                self._flatten(heights, cx, cy, radius, blend)
-
-        if self.auto_flatten_bases:
-            for start in self._starts.values():
-                self._flatten(heights, start.x, start.y, self.base_radius, self.base_radius * 0.6)
-        return heights
-
-    def _build_blocked(self) -> bytearray:
-        """Cells that no unit can cross, whatever their slope: 1 for each.
-
-        WorldBuilder has a tool that paints cells impassable, and real maps
-        use it a lot. The walls made with ``cliff=True`` are painted here in
-        the same way. A ramp or a flat place made later opens them again.
-        """
-        w, h, b = self._total_w, self._total_h, self.border
-        blocked = bytearray(w * h)
-
-        def cells(x_lo: float, x_hi: float, y_lo: float, y_hi: float):
-            x0, x1 = max(0, int(math.floor(x_lo)) + b), min(w - 2, int(math.ceil(x_hi)) + b)
-            y0, y1 = max(0, int(math.floor(y_lo)) + b), min(h - 2, int(math.ceil(y_hi)) + b)
+        kind = op[0]
+        if kind == "hill":
+            _, cx, cy, radius, height, falloff = op
+            if radius <= 0:
+                return
+            x0, x1, y0, y1 = box(cx, cy, radius)
+            for gy in range(y0, y1 + 1):
+                dy = gy - b - cy
+                for gx in range(x0, x1 + 1):
+                    dx = gx - b - cx
+                    dist = math.sqrt(dx * dx + dy * dy)
+                    if dist < radius:
+                        heights[gy * w + gx] += height * (1.0 - dist / radius) ** falloff
+        elif kind == "plateau":
+            _, cx, cy, radius, height, edge, cliff = op
+            if radius <= 0:
+                return
+            x0, x1, y0, y1 = box(cx, cy, radius)
+            for gy in range(y0, y1 + 1):
+                dy = gy - b - cy
+                for gx in range(x0, x1 + 1):
+                    dx = gx - b - cx
+                    dist = math.sqrt(dx * dx + dy * dy)
+                    if dist < radius:
+                        heights[gy * w + gx] += height * _smoothstep((radius - dist) / edge)
+            if cliff:
+                self._block_circle(blocked, cx, cy, max(0.0, radius - edge - 0.5), radius + 0.5, 1)
+        elif kind == "ridge":
+            _, sx, sy, ex, ey, height, width, cliff = op
+            # A wall has a flat top and steep sides. A ridge is round.
+            side = _wall_side(width, height) if cliff else width
+            x0 = max(0, int(math.floor(min(sx, ex) - width)) + b)
+            x1 = min(w - 1, int(math.ceil(max(sx, ex) + width)) + b)
+            y0 = max(0, int(math.floor(min(sy, ey) - width)) + b)
+            y1 = min(h - 1, int(math.ceil(max(sy, ey) + width)) + b)
             for gy in range(y0, y1 + 1):
                 for gx in range(x0, x1 + 1):
-                    # The middle of the cell, in cells of the playable area.
-                    yield gy * w + gx, gx - b + 0.5, gy - b + 0.5
+                    dist, _t = _segment_distance(gx - b, gy - b, sx, sy, ex, ey)
+                    if dist < width:
+                        heights[gy * w + gx] += height * _smoothstep((width - dist) / side)
+            if cliff:
+                self._block_line(blocked, sx, sy, ex, ey, width, 1)
+        elif kind == "ramp":
+            _, sx, sy, ex, ey, width, max_slope, dry = op
+            # The file holds no height out of this range.
+            lowest = self._dry_height() if dry else 0.0
+            start_h = min(max(heights[self._index(sx, sy)], lowest), MAX_HEIGHT)
+            end_h = min(max(heights[self._index(ex, ey)], lowest), MAX_HEIGHT)
+            if max_slope is not None:
+                limit = max_slope * math.hypot(ex - sx, ey - sy)
+                start_h = max(min(max(start_h, end_h - limit), end_h + limit), lowest)
+            reach = width * 1.6
+            x0 = max(0, int(math.floor(min(sx, ex) - reach)) + b)
+            x1 = min(w - 1, int(math.ceil(max(sx, ex) + reach)) + b)
+            y0 = max(0, int(math.floor(min(sy, ey) - reach)) + b)
+            y1 = min(h - 1, int(math.ceil(max(sy, ey) + reach)) + b)
+            for gy in range(y0, y1 + 1):
+                for gx in range(x0, x1 + 1):
+                    dist, t = _segment_distance(gx - b, gy - b, sx, sy, ex, ey)
+                    if dist < reach:
+                        target = start_h + (end_h - start_h) * t
+                        weight = 1.0 if dist <= width else _smoothstep((reach - dist) / (reach - width))
+                        i = gy * w + gx
+                        heights[i] += (target - heights[i]) * weight
+            self._block_line(blocked, sx, sy, ex, ey, width, 0)
+        elif kind == "noise":
+            _, amplitude, scale, seed = op
+            noise = _ValueNoise(seed)
+            for gy in range(h):
+                ny = gy / scale
+                row = gy * w
+                for gx in range(w):
+                    heights[row + gx] += amplitude * noise.at(gx / scale, ny)
+        elif kind == "relief":
+            _, amplitude, scale, order, seed = op
+            field = landscape.relief_field(w, h, b, self.width / 2.0, self.height / 2.0, order, scale, seed)
+            for i, value in enumerate(field):
+                heights[i] += amplitude * value
+        elif kind == "flatten":
+            _, cx, cy, radius, blend = op
+            self._flatten(heights, cx, cy, radius, blend)
+            self._block_circle(blocked, cx, cy, 0.0, radius, 0)
+        elif kind == "floor":
+            # Dry land stays dry: no hollow of the ground is under the water.
+            if self._water_level is not None:
+                low = self._dry_height()
+                for i, value in enumerate(heights):
+                    if value < low:
+                        heights[i] = low
+        elif kind in ("shape", "band"):
+            if kind == "shape":
+                _, cx, cy, table, edge, amount, target, outside, block, rough, seed = op
+                cells, weights = landscape.shape_cells(w, h, b, cx, cy, list(table), edge, outside)
+            else:
+                _, points, widths, edge, amount, target, strengths, block, rough, seed = op
+                cells, weights = landscape.band_cells(
+                    w, h, b, list(points), list(widths), edge, None if strengths is None else list(strengths),
+                )
+            if target is not None:
+                for i, weight in zip(cells, weights):
+                    heights[i] += (target - heights[i]) * (1.0 if weight > 1.0 else weight)
+            elif rough:
+                # Rugged ground: the higher, the rougher. Large bumps make
+                # peaks and saddles, small ones make the rock.
+                noise = _ValueNoise(seed)
+                at = noise.at
+                for i, weight in zip(cells, weights):
+                    x, y = i % w, i // w
+                    bump = 1.0 + rough * (1.3 * at(x / 13.0, y / 13.0) + 0.7 * at(x / 4.5, y / 4.5))
+                    heights[i] += amount * weight * bump
+            else:
+                for i, weight in zip(cells, weights):
+                    heights[i] += amount * weight
+            if block is not None:
+                low, high = block
+                last_x, last_y = w - 2, h - 2
+                for i, weight in zip(cells, weights):
+                    if low <= weight <= high and i % w <= last_x and i // w <= last_y:
+                        blocked[i] = 1
 
-        def paint_circle(cx: float, cy: float, inner: float, outer: float, value: int) -> None:
-            for i, x, y in cells(cx - outer, cx + outer, cy - outer, cy + outer):
-                if inner <= math.hypot(x - cx, y - cy) <= outer:
-                    blocked[i] = value
-
-        def paint_line(sx: float, sy: float, ex: float, ey: float, reach: float, value: int) -> None:
-            for i, x, y in cells(min(sx, ex) - reach, max(sx, ex) + reach, min(sy, ey) - reach, max(sy, ey) + reach):
-                if _segment_distance(x, y, sx, sy, ex, ey)[0] <= reach:
-                    blocked[i] = value
-
-        for op in self._height_ops:
-            kind = op[0]
-            if kind == "plateau" and op[6]:
-                _, cx, cy, radius, _height, edge, _ = op
-                paint_circle(cx, cy, max(0.0, radius - edge - 0.5), radius + 0.5, 1)
-            elif kind == "ridge" and op[7]:
-                _, sx, sy, ex, ey, height, width, _ = op
-                paint_line(sx, sy, ex, ey, width, 1)
-            elif kind == "ramp":
-                _, sx, sy, ex, ey, width, _max_slope = op
-                paint_line(sx, sy, ex, ey, width, 0)
-            elif kind == "flatten":
-                _, cx, cy, radius, _blend = op
-                paint_circle(cx, cy, 0.0, radius, 0)
-        if self.auto_flatten_bases:
-            for start in self._starts.values():
-                paint_circle(start.x, start.y, 0.0, self.base_radius, 0)
-        return blocked
+    def _dry_height(self) -> float:
+        """The lowest height of dry land; 0 for a map without water."""
+        return 0.0 if self._water_level is None else self._water_level + LAND_ABOVE_WATER
 
     def _index(self, x: float, y: float) -> int:
         gx = min(max(int(round(x)) + self.border, 0), self._total_w - 1)
@@ -841,7 +1259,8 @@ class MapBuilder:
         for dy in range(-probe, probe + 1, 2):
             for dx in range(-probe, probe + 1, 2):
                 samples.append(heights[self._index(cx + dx, cy + dy)])
-        target = sum(samples) / len(samples)
+        # A flat place is for a base or a building: it is dry land.
+        target = max(sum(samples) / len(samples), self._dry_height())
         target = round(target / MAP_HEIGHT_SCALE) * MAP_HEIGHT_SCALE
         reach = radius + blend
         x0 = max(0, int(math.floor(cx - reach)) + b)
@@ -875,10 +1294,30 @@ class MapBuilder:
 
     # ── Internal: textures ─────────────────────────────────────────────
 
-    def _build_blend_tiles(self, hm: HeightMap, blocked: bytearray | None = None) -> BlendTileData:
+    def _build_blend_tiles(
+        self,
+        hm: HeightMap,
+        blocked: bytearray | None = None,
+        cliffs: bytearray | None = None,
+        water: bytearray | None = None,
+        ranges: bytearray | None = None,
+    ) -> BlendTileData:
         w, h, b = hm.width, hm.height, self.border
         blocked = blocked or bytearray(w * h)
+        if ranges is None:
+            ranges = terrain.cell_ranges(hm)
+        cliffs = cliffs if cliffs is not None else terrain.cliff_cells(hm, ranges)
         grid = bytearray(w * h)  # texture class of each cell, 0 is the base
+        data = bytes(hm.data)
+        size = w * h
+
+        def paint_where(mask, tex_id: int) -> None:
+            """Give the texture to every cell that has 1 in the mask."""
+            flags = int.from_bytes(mask, "little")
+            if flags:
+                # One byte for each cell: all work is done on whole numbers.
+                kept = int.from_bytes(grid, "little") & ~(flags * 255)
+                grid[:] = (kept | (flags * tex_id)).to_bytes(size, "little")
 
         for op in self._paint_ops:
             kind, tex_id = op[0], op[1]
@@ -905,29 +1344,47 @@ class MapBuilder:
                     for gy in range(y0, y1):
                         grid[gy * w + x0:gy * w + x1] = bytes([tex_id]) * (x1 - x0)
             elif kind == "patches":
-                _, _, coverage, scale, seed = op
-                noise = _ValueNoise(seed)
-                # The noise is spread about evenly over -1..1, so this limit
-                # gives about the wanted share of the map.
-                limit = 1.0 - 2.0 * coverage
-                for gy in range(h):
-                    ny = gy / scale
-                    row = gy * w
-                    for gx in range(w):
-                        if noise.at(gx / scale, ny) > limit:
-                            grid[row + gx] = tex_id
+                _, _, coverage, scale, seed, order = op
+                if coverage <= 0.0:
+                    continue
+                values = landscape.relief_field(
+                    w, h, b, self.width / 2.0, self.height / 2.0, order, scale, seed, octaves=2, step=3,
+                )
+                # The limit that gives the wanted share of the map.
+                sample = sorted(values[::7])
+                limit = sample[min(len(sample) - 1, int(len(sample) * (1.0 - coverage)))] if coverage < 1.0 else -9.0
+                paint_where(bytes(1 if value > limit else 0 for value in values), tex_id)
             elif kind == "cliffs":
-                _, _, min_slope = op
-                limit = min_slope / MAP_HEIGHT_SCALE
-                data = hm.data
-                for gy in range(h - 1):
-                    row = gy * w
-                    for gx in range(w - 1):
-                        i = row + gx
-                        a, c, d, e = data[i], data[i + 1], data[i + w], data[i + w + 1]
-                        # A wall shows the cliff texture, so that players see it.
-                        if blocked[i] or max(a, c, d, e) - min(a, c, d, e) > limit:
-                            grid[i] = tex_id
+                _, _, min_slope, max_slope, walls = op
+                low = min_slope / MAP_HEIGHT_SCALE
+                high = 1e9 if max_slope is None else max_slope / MAP_HEIGHT_SCALE
+                steep = ranges.translate(bytes(1 if low < value <= high else 0 for value in range(256)))
+                # A wall shows the cliff texture, so that players see it.
+                paint_where(terrain.merge_cells(steep, blocked) if walls else steep, tex_id)
+            elif kind == "shore":
+                _, _, bed_id, land, shallow = op
+                if water is None or not any(water):
+                    continue
+                deep = terrain.shrink_cells(water, w, h, shallow) if shallow else water
+                near = terrain.grow_cells(water, w, h, land) if land else water
+                beach = int.from_bytes(near, "little") & ~int.from_bytes(deep, "little")
+                paint_where(beach.to_bytes(size, "little"), tex_id)
+                if bed_id >= 0:
+                    paint_where(deep, bed_id)
+            elif kind == "heights":
+                _, _, low, high = op
+                band = bytes(1 if low <= v * MAP_HEIGHT_SCALE <= high else 0 for v in range(256))
+                paint_where(data.translate(band), tex_id)
+            elif kind == "shape":
+                _, _, cx, cy, table = op
+                cells, _weights = landscape.shape_cells(w, h, b, cx, cy, list(table), 0.5)
+                for i in cells:
+                    grid[i] = tex_id
+            elif kind == "band":
+                _, _, points, half_width = op
+                cells, _weights = landscape.band_cells(w, h, b, list(points), half_width, 0.5)
+                for i in cells:
+                    grid[i] = tex_id
 
         classes: list[TextureClass] = []
         first_tile = 0
@@ -963,46 +1420,19 @@ class MapBuilder:
             bt.blend_tile_ndxes = array("h", bytes(2 * w * h))
         bt.extra_blend_tile_ndxes = array("h", bytes(2 * w * h))
         bt.cliff_info_ndxes = array("h", bytes(2 * w * h))
-        state = bytearray(terrain.compute_cliff_state(hm, bt.version))
-        row_bytes = BlendTileData.cliff_row_bytes(w, bt.version)
-        for gy in range(h - 1):
-            row = gy * w
-            if any(blocked[row:row + w]):
-                for gx in range(w - 1):
-                    if blocked[row + gx]:
-                        state[gy * row_bytes + (gx >> 3)] |= 1 << (gx & 7)
-        bt.cell_cliff_state = state
+        # The cliff flag of a cell: too steep, or under a wall.
+        flags = terrain.merge_cells(cliffs, blocked)
+        for gy in range(h):
+            flags[gy * w + w - 1] = 0
+        flags[(h - 1) * w:] = bytes(w)
+        bt.cell_cliff_state = terrain.pack_cells(flags, w, h, bt.version)
         bt.num_bitmap_tiles = first_tile
         bt.texture_classes = classes
         return bt
 
     # ── Internal: computer player helpers ──────────────────────────────
 
-    def _passable(self, hm: HeightMap, bt: BlendTileData, x: float, y: float) -> bool:
-        gx = int(math.floor(x)) + self.border
-        gy = int(math.floor(y)) + self.border
-        if not (0 <= gx < hm.width - 1 and 0 <= gy < hm.height - 1):
-            return False
-        return not terrain.get_cliff_bit(bt, hm.width, gx, gy)
-
-    def _snap_to_passable(self, hm: HeightMap, bt: BlendTileData, x: float, y: float) -> tuple[float, float]:
-        """Move a point to the nearest cell that units can stand on."""
-        x, y = self._clamp((x, y), margin=3.0)
-        if self._passable(hm, bt, x, y):
-            return x, y
-        for radius in range(1, 30):
-            best = None
-            for i in range(8 * radius):
-                angle = 2.0 * math.pi * i / (8 * radius)
-                px, py = self._clamp((x + radius * math.cos(angle), y + radius * math.sin(angle)), margin=3.0)
-                if self._passable(hm, bt, px, py):
-                    best = (px, py)
-                    break
-            if best:
-                return best
-        return x, y
-
-    def _add_ai_helpers(self, hm: HeightMap, bt: BlendTileData) -> None:
+    def _add_ai_helpers(self, ground: Ground) -> None:
         """Add what the skirmish computer player needs for each start.
 
         The computer player attacks player N along the paths "CenterN",
@@ -1012,6 +1442,12 @@ class MapBuilder:
         starts = [self._starts[n] for n in sorted(self._starts)]
         existing_labels = {label.lower() for wp in self._waypoints for label in wp.labels}
         existing_areas = {trigger.name for trigger in self._triggers}
+        home = (starts[0].x, starts[0].y)
+
+        def on_land(x: float, y: float, margin: float = 3.0) -> tuple[float, float]:
+            """The place nearest to (x, y) that units reach from the first base."""
+            x, y = self._clamp((x, y), margin=margin)
+            return ground.snap(x, y, home) or (x, y)
 
         for start in starts:
             others = [s for s in starts if s is not start]
@@ -1045,24 +1481,39 @@ class MapBuilder:
                 PATH_FLANK: (1.0, self._clamp((start.x + px * beside, start.y + py * beside), edge)),
                 PATH_BACKDOOR: (-1.0, self._clamp((start.x - px * beside, start.y - py * beside), edge)),
             }
-            steps = max(3, int(length / 25.0) + 1)
             for label, (side, (end_x, end_y)) in routes.items():
                 name = f"{label}{start.number}"
                 if name.lower() in existing_labels:
                     continue
                 begin_x = ox + ux * away + px * side * 6.0
                 begin_y = oy + uy * away + py * side * 6.0
-                # The control point of the curve pulls the path to one side.
+                # The path swings out to one side: its middle is a place there.
                 ctrl_x = (begin_x + end_x) / 2.0 + px * side * swing
                 ctrl_y = (begin_y + end_y) / 2.0 + py * side * swing
-                ids = []
-                for i in range(steps + 1):
-                    t = i / steps
-                    a, b2, c = (1 - t) * (1 - t), 2 * (1 - t) * t, t * t
-                    x = a * begin_x + b2 * ctrl_x + c * end_x
-                    y = a * begin_y + b2 * ctrl_y + c * end_y
-                    x, y = self._snap_to_passable(hm, bt, x, y)
-                    ids.append(self._add_waypoint(f"{name} {i + 1}", x, y, (name,)))
+                legs = [on_land(begin_x, begin_y)]
+                if side:
+                    legs.append(on_land(
+                        0.25 * begin_x + 0.5 * ctrl_x + 0.25 * end_x,
+                        0.25 * begin_y + 0.5 * ctrl_y + 0.25 * end_y,
+                    ))
+                legs.append(on_land(end_x, end_y))
+                # Units walk from point to point: each piece is a way that
+                # exists, around the water and the mountains.
+                line = [legs[0]]
+                for first, second in zip(legs, legs[1:]):
+                    way = ground.route(first, second) or [first, second]
+                    line.extend(way[1:])
+                total = landscape.line_length(line)
+                points = landscape.resample(line, min(24.0, max(6.0, total / 3.0)))
+                points = [point for i, point in enumerate(points) if i == 0 or math.hypot(
+                    point[0] - points[i - 1][0], point[1] - points[i - 1][1]) > 0.5]
+                while len(points) < 3:
+                    points.insert(1, ((points[0][0] + points[1][0]) / 2.0, (points[0][1] + points[1][1]) / 2.0)
+                                  if len(points) > 1 else points[0])
+                ids = [
+                    self._add_waypoint(f"{name} {i + 1}", x, y, (name,))
+                    for i, (x, y) in enumerate(points)
+                ]
                 self._links.extend(zip(ids, ids[1:]))
 
             # Real maps: the inner area is about 50 cells from the start to its
@@ -1085,20 +1536,22 @@ class MapBuilder:
 
     # ── Internal: objects ──────────────────────────────────────────────
 
-    def _build_objects(self, hm: HeightMap, bt: BlendTileData) -> list[MapObject]:
+    def _build_objects(self, ground: Ground) -> list[MapObject]:
         objects: list[MapObject] = []
         starts = list(self._starts.values())
         keep_free = self.base_radius * 0.8
-        scenery = set(self._theme.trees) | set(self._theme.bushes) | set(self._theme.rocks)
-        scenery |= set(OBJECTS["trees"]) | set(OBJECTS["snow_trees"]) | set(OBJECTS["bushes"]) | set(OBJECTS["rocks"])
 
         for pending in self._objects:
             x, y = pending.x, pending.y
-            if pending.name in scenery:
-                # Trees and rocks must not block a base or stand on a cliff.
+            if pending.scenery:
+                # Trees and rocks must not block a base, stand on a cliff or in water.
                 if any(math.hypot(x - s.x, y - s.y) < keep_free for s in starts):
                     continue
-                if not self._passable(hm, bt, x, y):
+                if 0.0 <= x <= self.width and 0.0 <= y <= self.height:
+                    if not ground.is_free(x, y):
+                        continue
+                elif ground.is_water(x, y) or ground.slope_at(x, y, 1) > 7.0:
+                    # Outside the playable area: the land that players see.
                     continue
             props = _object_props(pending.owner, f"{pending.name} {self._next_unique}")
             self._next_unique += 1
@@ -1113,6 +1566,18 @@ class MapBuilder:
                     props=props,
                 )
             )
+
+        # A road is a pair of objects for each piece: the game reads the
+        # second point from the object that follows the first.
+        for kind, line in self._roads:
+            for first, second in zip(line, line[1:]):
+                for flag, (x, y) in ((ObjectFlags.ROAD_POINT1, first), (ObjectFlags.ROAD_POINT2, second)):
+                    props = _object_props(NEUTRAL_TEAM, f"{kind} {self._next_unique}")
+                    self._next_unique += 1
+                    objects.append(MapObject(
+                        x=x * MAP_XY_FACTOR, y=y * MAP_XY_FACTOR, z=0.0, angle=0.0,
+                        flags=int(flag), name=kind, props=props,
+                    ))
 
         for waypoint in self._waypoints:
             props = _object_props(NEUTRAL_TEAM, waypoint.name)
@@ -1263,35 +1728,3 @@ def _segment_distance(px: float, py: float, ax: float, ay: float, bx: float, by:
     t = ((px - ax) * dx + (py - ay) * dy) / length2
     t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
     return math.hypot(px - (ax + dx * t), py - (ay + dy * t)), t
-
-
-class _ValueNoise:
-    """Smooth 2D noise in -1..1 from a lattice of random values."""
-
-    def __init__(self, seed: int | None):
-        self._rng_seed = random.Random(seed).getrandbits(32)
-        self._cache: dict[tuple[int, int], float] = {}
-
-    def _lattice(self, ix: int, iy: int) -> float:
-        key = (ix, iy)
-        value = self._cache.get(key)
-        if value is None:
-            n = (ix * 374761393 + iy * 668265263 + self._rng_seed * 2246822519) & 0xFFFFFFFF
-            n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
-            n ^= n >> 16
-            value = n / 0x7FFFFFFF - 1.0
-            self._cache[key] = value
-        return value
-
-    def at(self, x: float, y: float) -> float:
-        ix, iy = math.floor(x), math.floor(y)
-        fx, fy = x - ix, y - iy
-        sx = fx * fx * (3.0 - 2.0 * fx)
-        sy = fy * fy * (3.0 - 2.0 * fy)
-        a = self._lattice(ix, iy)
-        b = self._lattice(ix + 1, iy)
-        c = self._lattice(ix, iy + 1)
-        d = self._lattice(ix + 1, iy + 1)
-        top = a + (b - a) * sx
-        bottom = c + (d - c) * sx
-        return top + (bottom - top) * sy

@@ -176,6 +176,12 @@ The game skips an object with a name it does not know. `catalog.py` lists the 93
 
 **Waypoints are objects** with the name `*Waypoints/Waypoint` and the keys `waypointID` (int), `waypointName` and `waypointPathLabel1` to `3`. The start of player N is the waypoint `Player_N_Start`. The number of players of a map is the number of these waypoints, counted from 1 (`MapCache`).
 
+**Roads are objects.** The flags of an object (`MapObject.h`): `0x002` road point 1, `0x004` road point 2, `0x008` angled corner, `0x010` bridge point 1, `0x020` bridge point 2, `0x040` tight corner, `0x080` join. One road piece is two objects in a row: an object with the flag road point 1, and the next object with the flag road point 2 (`W3DRoadBuffer::addMapObjects`). The game skips a point 1 that has no point 2 after it. The name of the two objects is the name of a road in the game data, for example `TwoLaneDarkDirt`; `catalog.py` lists the road names that real maps use. Two pieces join in a curve or in a crossing where a point of one piece has the same x and y as a point of the other piece. A road is a picture on the ground: it does not change where units can go. The game stops at `MaxRoadSegments` pieces (a value of the game data); the real map with the most roads has 1330 pieces.
+
+A bridge is two objects in a row with the flags bridge point 1 and bridge point 2 (`W3DBridgeBuffer`). Ground units cross water on a bridge. The generator does not make bridges: a river gets fords.
+
+**Limits.** The game draws 4000 trees at most and skips each tree after that (`W3DTreeBuffer::addTree`, `MAX_TREES`). The limit for props is the same (`W3DPropBuffer::addProp`, `MAX_PROPS`). Of the 406 real maps, half have 400 trees or fewer, one in ten has more than 1100 and the largest has 3852. The generator puts 2400 trees and bushes at most on a map.
+
 ### PolygonTriggers
 
 `PolygonTrigger::ParsePolygonTriggersDataChunk`
@@ -191,6 +197,8 @@ count × {
   points        i32 count, then count × { x i32, y i32, z i32 }   world units
 }
 ```
+
+**Water.** A trigger with `is water` is a water area. The water surface is flat at the z of the first point (`TerrainLogic::getWaterHeight`). A place is under water when it lies inside a water area and the ground there is lower than the water surface (`TerrainLogic::isUnderwater`). Ground units cannot enter a cell that has a corner under water (`Pathfinder::classifyMapCell`). So one rectangle over the whole map at one height is enough: the height map decides where the lakes, the rivers and the sea are. `MapBuilder.set_water_level` adds that rectangle, and `add_lake`, `add_river` and `add_sea` lower the ground below it. `add_ford` raises a strip of a river above the water, so that units can cross.
 
 ### GlobalLighting
 

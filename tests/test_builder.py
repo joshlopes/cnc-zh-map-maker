@@ -319,4 +319,6 @@ def test_bad_arguments():
 def test_safe_map_name():
     assert safe_map_name("  Desert: Clash / 2!  ") == "Desert Clash 2"
     assert safe_map_name("") == "Generated Map"
-    assert safe_map_name("Ünïcödé Mäp") == "ncd Mp"
+    # A letter with an accent keeps its letter.
+    assert safe_map_name("Ünïcödé Mäp") == "Unicode Map"
+    assert safe_map_name("Desfiladeiro São João") == "Desfiladeiro Sao Joao"
