@@ -698,12 +698,12 @@ class MapMakerApp:
                           wraplength=540, justify="left"), "quick.after").pack(side="bottom", anchor="w", pady=(0, 2))
 
         self._tr(tk.Label(frame, anchor="w", font=FONT_TITLE, fg=c["text"], bg=c["surface"]),
-                 "quick.title").pack(anchor="w", pady=(20, 8))
+                 "quick.title").pack(anchor="w", pady=(14, 6))
         self._tr(tk.Label(frame, font=FONT_BODY, fg=c["text_dim"], bg=c["surface"],
                           wraplength=540, justify="left"), "quick.intro").pack(anchor="w")
 
         self._tr(tk.Label(frame, anchor="w", font=FONT_HEADING, fg=c["text"], bg=c["surface"]),
-                 "quick.opponents").pack(anchor="w", pady=(34, 10))
+                 "quick.opponents").pack(anchor="w", pady=(24, 8))
         self.opponents_seg = Segmented(
             frame, list(range(1, MAX_OPPONENTS + 1)), start_opponents(self.config),
             self._on_opponents_changed, font=FONT_CHOICE, padx=18, pady=9,
@@ -713,7 +713,7 @@ class MapMakerApp:
         self.quick_hint.pack(anchor="w", pady=(8, 0))
 
         self._tr(tk.Label(frame, anchor="w", font=FONT_HEADING, fg=c["text"], bg=c["surface"]),
-                 "quick.size").pack(anchor="w", pady=(24, 10))
+                 "quick.size").pack(anchor="w", pady=(18, 8))
         # Five sizes: less room on each side of a text than for the opponents.
         self.quick_size_seg = Segmented(
             frame, QUICK_SIZES, start_quick_size(self.config), self._on_opponents_changed,
@@ -741,12 +741,12 @@ class MapMakerApp:
             relief="flat", bd=0, highlightthickness=0, cursor="hand2",
             padx=52, pady=16,
         )
-        self.quick_btn.pack(anchor="w", pady=(34, 0))
+        self.quick_btn.pack(anchor="w", pady=(26, 0))
 
         # What the map on the screen holds. Empty until there is a map.
         self.quick_result = tk.Label(frame, anchor="w", font=FONT_SMALL, fg=c["success"], bg=c["surface"],
                                      wraplength=540, justify="left")
-        self.quick_result.pack(anchor="w", pady=(22, 0))
+        self.quick_result.pack(anchor="w", pady=(16, 0))
 
     def _build_options(self, frame):
         c = COLORS
