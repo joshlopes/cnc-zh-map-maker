@@ -1590,10 +1590,30 @@ def self_test(out_dir: Path) -> dict:
     return report
 
 
+def close_splash() -> bool:
+    """Close the start picture of the Windows program (build_exe.py --splash).
+
+    The picture shows from the click until the window is ready. A run from
+    the source has no picture. Return True if a picture was closed.
+    """
+    try:
+        import pyi_splash  # only inside a PyInstaller build with --splash
+    except ImportError:
+        return False
+    try:
+        pyi_splash.close()
+    except Exception:
+        return False
+    return True
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+        close_splash()
         sys.exit(0 if self_test(Path(sys.argv[2]))["ok"] else 1)
     app = MapMakerApp()
+    # The window shows when the main loop starts: close the picture then.
+    app.root.after(0, close_splash)
     app.run()
 
 

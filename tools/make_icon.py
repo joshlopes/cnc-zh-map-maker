@@ -1,7 +1,7 @@
 """Draw the icon of the program.
 
     pip install Pillow
-    python tools/make_icon.py                 # writes assets/icon.ico and assets/icon.png
+    python tools/make_icon.py                 # writes assets/icon.ico, icon.png and splash.png
     python tools/make_icon.py --sheet out.png # also a sheet of the sizes on light and dark ground
 
 The icon is a hill on a map: contour lines in green on a dark square, and a
@@ -18,7 +18,7 @@ import argparse
 import math
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -123,7 +123,7 @@ def _pin(pen: ImageDraw.ImageDraw, tip: tuple, head_y: float, radius: float, col
 
 
 def write(folder: Path = ASSETS) -> tuple:
-    """Write icon.ico (all the sizes) and icon.png (256) in ``folder``."""
+    """Write icon.ico (all the sizes), icon.png (256) and splash.png in ``folder``."""
     folder.mkdir(parents=True, exist_ok=True)
     images = {size: draw(size) for size in ICO_SIZES}
     ico = folder / "icon.ico"
@@ -132,7 +132,31 @@ def write(folder: Path = ASSETS) -> tuple:
                  append_images=[images[s] for s in ICO_SIZES if s != max(ICO_SIZES)])
     png = folder / "icon.png"
     images[PNG_SIZE].save(png, format="PNG", optimize=True)
-    return ico, png
+    start = folder / "splash.png"
+    splash().save(start, format="PNG", optimize=True)
+    return ico, png, start
+
+
+SPLASH_SIZE = (480, 200)
+
+
+def splash() -> Image.Image:
+    """The picture that shows while the program starts (PyInstaller --splash).
+
+    The one-file exe needs time to unpack before the window shows. The
+    picture tells the person that the program is opening, in both languages.
+    """
+    width, height = SPLASH_SIZE
+    picture = Image.new("RGB", SPLASH_SIZE, NAVY)
+    pen = ImageDraw.Draw(picture)
+    pen.rectangle((0, 0, width - 1, height - 1), outline=NAVY_EDGE, width=2)
+    icon = draw(128)
+    picture.paste(icon, (28, (height - 128) // 2), icon)
+    left = 184
+    pen.text((left, 52), "ZH Map Maker", font=ImageFont.load_default(34), fill=RED)
+    pen.text((left, 104), "A abrir...", font=ImageFont.load_default(22), fill=WHITE)
+    pen.text((left, 136), "Opening...", font=ImageFont.load_default(16), fill=(139, 148, 163))
+    return picture
 
 
 def sheet(path: Path) -> Path:

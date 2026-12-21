@@ -76,3 +76,22 @@ def test_the_build_of_the_exe_uses_the_icon():
     assert '"--icon", "NONE"' not in build
     assert '"--icon", str(icon)' in build
     assert 'f"{icon_png}{sep}assets"' in build
+
+
+def test_the_splash_shows_while_the_exe_starts():
+    png = (ASSETS / "splash.png").read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    build = (ROOT / "build_exe.py").read_text(encoding="utf-8")
+    assert '"--splash", str(splash)' in build
+    # A run from the source has no splash to close.
+    assert gui.close_splash() is False
+
+
+def test_the_splash_closes_when_the_window_is_ready(monkeypatch):
+    closed = []
+    module = types.ModuleType("pyi_splash")
+    module.close = lambda: closed.append(True)
+    monkeypatch.setitem(__import__("sys").modules, "pyi_splash", module)
+
+    assert gui.close_splash() is True
+    assert closed == [True]
