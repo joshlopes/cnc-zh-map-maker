@@ -207,7 +207,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         MapOptions, MapSpec, build_map, options_from_text, random_name, random_options, spec_from_options,
     )
 
-    size_word, size_value, size_cells = None, None, 0
+    size_word, size_value, size_cells = None, None, None
     if args.size:
         text = args.size.lower()
         if text in generator.SIZE_WORDS:
@@ -242,7 +242,14 @@ def cmd_create(args: argparse.Namespace) -> int:
             value = getattr(args, key)
             if value is not None:
                 data[key] = value
-        if size_word or size_value:
+        if size_cells is not None:
+            # A side in cells follows the number of players, as without a spec.
+            try:
+                players = int(data.get("players") or 2)
+            except (TypeError, ValueError):
+                players = 2
+            data["size"] = [generator.valid_cells(players, size_cells)] * 2
+        elif size_word or size_value:
             data["size"] = size_word or size_value
         elif args.players is not None:
             data.pop("size", None)     # the size follows the number of players
@@ -274,7 +281,7 @@ def cmd_create(args: argparse.Namespace) -> int:
             options.name = random_name(options, random.Random(options.seed), args.language, taken=taken)
         if size_word:
             options.size = size_word
-        if size_cells:
+        if size_cells is not None:
             options.cells = size_cells
             size_value = None           # the options keep the side in the range of the players
         spec = spec_from_options(options, args.language)

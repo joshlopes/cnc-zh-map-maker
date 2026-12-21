@@ -199,7 +199,7 @@ def start_quick_cells(config: dict) -> int:
 
 def read_cells(text: str) -> int:
     """The side that a person typed. Empty gives the default side."""
-    return int(text) if text.isdigit() and int(text) > 0 else DEFAULT_CELLS
+    return int(text) if text.isdecimal() and int(text) > 0 else DEFAULT_CELLS
 
 
 def value_label(group: str, value: object) -> str:
@@ -688,7 +688,7 @@ class MapMakerApp:
 
     def _cells_check(self) -> str:
         """A check for a box that takes a side in cells: up to three digits."""
-        return self.root.register(lambda text: text == "" or (text.isdigit() and len(text) <= 3))
+        return self.root.register(lambda text: text == "" or (text.isdecimal() and len(text) <= 3))
 
     def _build_quick(self, frame):
         """The Quick tab: the number of opponents, the size and one button."""
