@@ -25,7 +25,12 @@ def build():
         print("Installing anthropic SDK...")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "anthropic"])
 
-    src_dir = Path(__file__).parent / "src" / "cnc_zh_map_maker"
+    root = Path(__file__).parent
+    src_dir = root / "src" / "cnc_zh_map_maker"
+    # The icon (tools/make_icon.py): the .ico for the exe and its shortcuts,
+    # the PNG for the window. The GUI finds them in sys._MEIPASS/assets.
+    icon = root / "assets" / "icon.ico"
+    icon_png = root / "assets" / "icon.png"
     main_script = src_dir / "gui.py"
 
     # Path-separator for --add-data is OS-dependent (Windows uses ';', POSIX ':')
@@ -36,8 +41,10 @@ def build():
         "--onefile",
         "--windowed",  # No console window
         "--name", "ZH-Map-Maker",
-        "--icon", "NONE",
+        "--icon", str(icon),
         "--add-data", f"{src_dir}{sep}cnc_zh_map_maker",
+        "--add-data", f"{icon}{sep}assets",
+        "--add-data", f"{icon_png}{sep}assets",
         # Hidden imports that PyInstaller might miss
         "--hidden-import", "cnc_zh_map_maker",
         "--hidden-import", "cnc_zh_map_maker.ai_generator",

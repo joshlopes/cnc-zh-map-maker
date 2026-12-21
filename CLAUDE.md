@@ -47,6 +47,10 @@ tools/
   options_sweep.py   - build a map for every combination of the options, and maps by chance
   gui_screenshots.py - screenshots of every GUI state (Linux in Docker, or macOS)
   exe_self_test.py   - run the self test of a built program and print its report
+  make_icon.py       - draw the icon of the program (needs Pillow; the program does not)
+assets/
+  icon.ico           - the icon of the exe and its shortcuts: 16 to 256 pixels
+  icon.png           - the icon of the window (256 pixels)
 ```
 
 ## Key Concepts
@@ -138,7 +142,7 @@ zh-map names textures Sand
 - `zh-map-gui` starts the GUI. The Quick tab asks only for the number of opponents and uses `random_options`; it puts its choices in the form of the Options tab. The Options tab is a form for `MapOptions`. These two tabs need no AI and no network. The "Describe in words" tab uses Claude with an API key and reads keywords without one.
 - The GUI holds no text for a person: each text has a key in `i18n.py`, in English and in European Portuguese, and the code calls `t(key)`. The switch in the header changes the language while the window is open; the first start takes the language of the system. `tests/test_i18n.py` compares the two tables and scans `gui.py` for literal texts. A new option value needs a `value.<group>.<value>` key in both tables.
 - Worker threads must not call Tk. They put the result in a queue and the main thread polls it (`_poll_result`).
-- `python build_exe.py` builds `dist/ZH-Map-Maker.exe` with PyInstaller. A push to `main` builds and publishes a release (`.github/workflows/release.yml`).
+- `python build_exe.py` builds `dist/ZH-Map-Maker.exe` with PyInstaller. It gives the exe `assets/icon.ico` and puts both icon files in the bundle. The window finds them with `gui.find_asset` (in `sys._MEIPASS/assets` first, then in `assets/`); with no file the window keeps the icon of Tk. To change the icon, edit `tools/make_icon.py`, run it and commit the two files. A push to `main` builds and publishes a release (`.github/workflows/release.yml`).
 - `ZH-Map-Maker.exe --self-test <folder>` (also `zh-map-gui --self-test <folder>`) makes the window without showing it, makes a map with the Options tab and one with the Quick tab, changes the language, checks the maps and writes `self-test.json`. `python tools/exe_self_test.py <program>` runs it and prints the report. The CI and the release run it on the built exe.
 - After a change that a user can see, make new screenshots with `tools/gui_screenshots.py` (the command is in its docstring) and put them in `docs/screenshots/ui/gui/`.
 

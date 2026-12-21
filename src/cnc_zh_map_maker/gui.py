@@ -94,6 +94,29 @@ CATEGORIES = (
 
 CONFIG_FILE = Path.home() / ".cnc-zh-map-maker.json"
 
+
+def asset_folders() -> list[Path]:
+    """The folders that can hold the files of the icon (tools/make_icon.py).
+
+    The Windows program unpacks them to ``sys._MEIPASS/assets``. A run from
+    the source tree finds them in ``assets/`` at the top of the repository.
+    """
+    folders = []
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        folders.append(Path(bundle) / "assets")
+    folders.append(Path(__file__).resolve().parents[2] / "assets")
+    return folders
+
+
+def find_asset(name: str) -> Optional[Path]:
+    """The path of an asset file, or None if no folder holds it."""
+    for folder in asset_folders():
+        path = folder / name
+        if path.is_file():
+            return path
+    return None
+
 # ---------------------------------------------------------------------------
 # Theme
 # ---------------------------------------------------------------------------
@@ -301,6 +324,7 @@ class MapMakerApp:
         self.root = tk.Tk()
         self.root.title(t("app.title"))
         self.root.configure(bg=COLORS["bg"])
+        self.icon_file: Optional[Path] = self._set_icon()
         self._set_geometry(*WINDOW_SIZE, min_width=980, min_height=560)
 
         self.current_map: Optional[MapFile] = None
@@ -338,6 +362,26 @@ class MapMakerApp:
         self._refresh_api_status()
 
         self.root.bind("<Control-Return>", lambda _: self._generate())
+
+    def _set_icon(self) -> Optional[Path]:
+        """Give the window the icon of the program. Return the PNG that it uses.
+
+        A missing or broken file gives the default icon of Tk; the window
+        still starts.
+        """
+        png = find_asset("icon.png")
+        if png is None:
+            return None
+        try:
+            self._icon_image = tk.PhotoImage(file=str(png))
+            self.root.iconphoto(True, self._icon_image)
+            ico = find_asset("icon.ico")
+            if sys.platform == "win32" and ico is not None:
+                # The .ico has a small picture for the title bar and the taskbar.
+                self.root.iconbitmap(default=str(ico))
+        except tk.TclError:
+            return None
+        return png
 
     def _set_geometry(self, w, h, *, min_width, min_height):
         sw = self.root.winfo_screenwidth()
@@ -1479,6 +1523,7 @@ def self_test(out_dir: Path) -> dict:
         report["tk"] = str(app.root.tk.call("info", "patchlevel"))
         report["language"] = get_language()
         report["languages"] = list(LANGUAGES)
+        report["icon"] = app.icon_file.name if app.icon_file else None
         report["quick_tab"] = TABS[0] == "quick" and next(iter(app._tabs)) == "quick"
 
         app._show_tab("options")
@@ -1523,6 +1568,8 @@ def self_test(out_dir: Path) -> dict:
             and report["quick_tab"] and report["language_switch"]
             and not quick["errors"] and quick["preview"] and quick["form"]
             and quick["players"] == SELF_TEST_OPPONENTS + 1
+            # The Windows program must carry its icon.
+            and (report["icon"] is not None or not getattr(sys, "frozen", False))
         )
     except Exception:
         report["error"] = traceback.format_exc()
